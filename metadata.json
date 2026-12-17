@@ -1,0 +1,6 @@
+{
+  "name": "Aurelia AR",
+  "description": "PWA-бутик и студия AR-примерки ювелирных украшений Aurelia с синхронизацией Firebase Firestore.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
