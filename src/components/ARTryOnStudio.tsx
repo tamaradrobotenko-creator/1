@@ -16,7 +16,6 @@ import {
   Share2,
   ShoppingBag,
   SlidersHorizontal,
-  Sparkles,
   SwitchCamera,
   X,
   ZoomIn,
@@ -51,7 +50,6 @@ import {
   computeFaceJewelryAnchors,
   computeHandJewelryAnchors,
   computeJewelryPlacements,
-  computeStudioBraceletWristMetrics,
   computeStudioHandMetrics,
   extractAvailableChainLengths,
   FaceJewelryAnchors,
@@ -72,10 +70,6 @@ import {
   STUDIO_HAND_OBJECT_POS_Y,
   STUDIO_PORTRAIT_NATURAL_H,
   STUDIO_PORTRAIT_NATURAL_W,
-  STUDIO_WRIST_NATURAL_H,
-  STUDIO_WRIST_NATURAL_W,
-  STUDIO_WRIST_OBJECT_POS_X,
-  STUDIO_WRIST_OBJECT_POS_Y,
 } from '../utils/earringPlacement';
 import {
   NormalizedBraceletSprite,
@@ -758,7 +752,6 @@ interface ARTryOnStudioProps {
   onOrderSet?: (items: Array<{ product: CatalogProduct; size?: string }>) => void;
   onRecordTriedProduct?: (productId: string) => void;
   onNotify?: (message: string) => void;
-  onLongPressAdmin?: () => void;
   onCameraCaptureOpenChange?: (open: boolean) => void;
 }
 
@@ -782,10 +775,9 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
   onOrderSet,
   onRecordTriedProduct,
   onNotify,
-  onLongPressAdmin,
   onCameraCaptureOpenChange,
 }) => {
-  const [engineMode, setEngineMode] = useState<EngineMode>('OFFLINE_AR');
+  const [engineMode] = useState<EngineMode>('OFFLINE_AR');
   const [ringFinger, setRingFinger] = useState<RingFingerId>('ring');
   const ringFingerRef = useRef<RingFingerId>('ring');
   ringFingerRef.current = ringFinger;
@@ -1196,7 +1188,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
   );
   const [ringSizeModalOpen, setRingSizeModalOpen] = useState(false);
 
-  // Stage zoom & pan state (1.0x .. 2.4x) for inspecting jewelry details up close
+  // Stage zoom & pan state (0.62x..2.4x on hand model, 1.0x..2.4x elsewhere)
   const [stageZoom, setStageZoom] = useState(1);
   const [stagePan, setStagePan] = useState<{ x: number; y: number }>({
     x: 0,
@@ -1205,6 +1197,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
   const [isStageGesturing, setIsStageGesturing] = useState(false);
   const stageZoomRef = useRef(1);
   const stagePanRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const userAdjustedStageViewRef = useRef(false);
   const activeStagePointersRef = useRef<
     Map<number, { x: number; y: number; time: number }>
   >(new Map());
@@ -1222,6 +1215,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
     startY: number;
     startPanX: number;
     startPanY: number;
+    moved: boolean;
   } | null>(null);
   const lastStageTapRef = useRef<{
     time: number;
@@ -1267,7 +1261,6 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
   const ambientCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const studioBgImgRef = useRef<HTMLImageElement | null>(null);
   const photoBgImgRef = useRef<HTMLImageElement | null>(null);
-  const adminLongPressTimerRef = useRef<number | null>(null);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [stageSize, setStageSize] = useState({ width: 390, height: 700 });
@@ -1821,9 +1814,12 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
         return next;
       }
 
-      // Для колец и браслетов оставляем только активный слот кисти
+      // Для колец и браслетов сохраняем оба слота кисти вместе (кольца + браслет на одной модели руки)
       // (и осознанно собранные в комплект слоты, но никогда — стартовые «Сережки» по умолчанию)
       const next: Partial<Record<WearSlot, CatalogProduct>> = {};
+      for (const s of HAND_SLOTS) {
+        if (prev[s]) next[s] = prev[s];
+      }
       if (preserveCross) {
         for (const s of UPPER_BODY_SLOTS) {
           if (prev[s] && intentional.has(s)) next[s] = prev[s];
@@ -2538,21 +2534,23 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
     }
   }, [cameraResolvedFacing, closeCameraCapture, stopCameraStream]);
 
-  const useBraceletWristModel =
-    studioPreset === 'HAND' &&
+  const isStudioHandMode = sourceMode === 'STUDIO' && studioPreset === 'HAND';
+  const focusBraceletOnHand =
+    isStudioHandMode &&
     (activeSlot === 'BRACELETS' ||
       (slotFilter === 'BRACELETS' && activeSlot !== 'RINGS'));
+  const stageMinZoom = isStudioHandMode ? 0.62 : 1;
 
   // Determine which worn slots are rendered together on the current model view
   const activeViewSlots: WearSlot[] = useMemo(() => {
     if (sourceMode === 'STUDIO') {
       if (studioPreset === 'HAND') {
-        return useBraceletWristModel ? ['BRACELETS'] : ['RINGS'];
+        return HAND_SLOTS;
       }
       return UPPER_BODY_SLOTS;
     }
     return isUpperBodySlot(activeSlot) ? UPPER_BODY_SLOTS : HAND_SLOTS;
-  }, [sourceMode, studioPreset, activeSlot, useBraceletWristModel]);
+  }, [sourceMode, studioPreset, activeSlot]);
 
   const visibleWornEntries = useMemo(() => {
     return activeViewSlots
@@ -2637,11 +2635,66 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
     });
   };
 
+  const getDefaultStageView = useCallback((): {
+    zoom: number;
+    pan: { x: number; y: number };
+  } => {
+    if (!isStudioHandMode) {
+      return { zoom: 1, pan: { x: 0, y: 0 } };
+    }
+    const w = stageRef.current?.clientWidth || stageSize.width || 390;
+    const h = stageRef.current?.clientHeight || stageSize.height || 700;
+    const handMetrics = computeStudioHandMetrics(w, h);
+    const coverScale = Math.max(
+      w / STUDIO_HAND_NATURAL_W,
+      h / STUDIO_HAND_NATURAL_H
+    );
+    const renderedH = STUDIO_HAND_NATURAL_H * coverScale;
+    const offsetY = (h - renderedH) * STUDIO_HAND_OBJECT_POS_Y;
+    const bottomEdgeY = offsetY + renderedH;
+
+    if (focusBraceletOnHand) {
+      // Центрируем запястье в открытой зоне экрана (~51% высоты) и подбираем минимальный
+      // зум так, чтобы предплечье на фото доходило до самого низа экрана (100%) без обрезки и размытия
+      const targetWristY = h * 0.51;
+      const distWristToBottom = Math.max(120, bottomEdgeY - handMetrics.wristY);
+      const minFullBleedZoom = (h - targetWristY) / distWristToBottom;
+      const zoom = Number(
+        Math.max(1.2, Math.min(1.52, minFullBleedZoom + 0.02)).toFixed(3)
+      );
+      const wristYAtZeroPan = h * 0.5 + (handMetrics.wristY - h * 0.5) * zoom;
+      const liftY = Math.round(targetWristY - wristYAtZeroPan);
+      return { zoom, pan: { x: 0, y: liftY } };
+    }
+
+    // Для колец — комфортный крупный план пальцев; при отдалении «−» видна вся рука с браслетом
+    const ringZoom = 1.24;
+    const maxTopPanY = Math.round((h * (ringZoom - 1)) / 2);
+    return { zoom: ringZoom, pan: { x: 0, y: maxTopPanY } };
+  }, [focusBraceletOnHand, isStudioHandMode, stageSize.height, stageSize.width]);
+
   const clampStagePan = useCallback(
     (panX: number, panY: number, zoom: number) => {
-      if (zoom <= 1.01) return { x: 0, y: 0 };
       const w = stageRef.current?.clientWidth || stageSize.width || 390;
       const h = stageRef.current?.clientHeight || stageSize.height || 700;
+
+      if (isStudioHandMode) {
+        const maxX = zoom > 1.01 ? Math.max(0, (w * (zoom - 1)) / 2) : 0;
+        const handMetrics = computeStudioHandMetrics(w, h);
+        const wristYAtZeroPan = h * 0.5 + (handMetrics.wristY - h * 0.5) * zoom;
+        const minYForWrist = Math.round(h * 0.48 - wristYAtZeroPan);
+        const minY = Math.min(-(h * Math.max(0, zoom - 1)) / 2, minYForWrist);
+        const maxY =
+          zoom >= 1
+            ? Math.max(0, (h * (zoom - 1)) / 2)
+            : Math.round(h * 0.04);
+        return {
+          x: Math.max(-maxX, Math.min(maxX, panX)),
+          y: Math.max(minY, Math.min(maxY, panY)),
+        };
+      }
+
+      if (zoom <= 1.01) return { x: 0, y: 0 };
       const maxX = Math.max(0, (w * (zoom - 1)) / 2);
       const maxY = Math.max(0, (h * (zoom - 1)) / 2);
       return {
@@ -2649,39 +2702,61 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
         y: Math.max(-maxY, Math.min(maxY, panY)),
       };
     },
-    [stageSize.height, stageSize.width]
+    [isStudioHandMode, stageSize.height, stageSize.width]
   );
 
   const applyStageZoom = useCallback(
     (nextZoomRaw: number, focalClientX?: number, focalClientY?: number) => {
-      const clamped = Math.max(1, Math.min(2.4, nextZoomRaw));
-      const nextZoom = clamped <= 1.03 ? 1 : Number(clamped.toFixed(3));
+      const clamped = Math.max(stageMinZoom, Math.min(2.4, nextZoomRaw));
+      const nextZoom =
+        Math.abs(clamped - 1) <= 0.03 ? 1 : Number(clamped.toFixed(3));
       const prevZoom = stageZoomRef.current;
       const prevPan = stagePanRef.current;
 
+      userAdjustedStageViewRef.current = true;
+
       let nextPan = { x: 0, y: 0 };
-      if (nextZoom > 1) {
+      const hasFocal =
+        typeof focalClientX === 'number' &&
+        typeof focalClientY === 'number' &&
+        Boolean(stageRef.current);
+
+      if (hasFocal && stageRef.current) {
         const ratio = nextZoom / prevZoom;
-        if (
-          typeof focalClientX === 'number' &&
-          typeof focalClientY === 'number' &&
-          stageRef.current
-        ) {
-          const rect = stageRef.current.getBoundingClientRect();
-          const cx = focalClientX - (rect.left + rect.width / 2);
-          const cy = focalClientY - (rect.top + rect.height / 2);
-          nextPan = clampStagePan(
-            cx - (cx - prevPan.x) * ratio,
-            cy - (cy - prevPan.y) * ratio,
-            nextZoom
-          );
+        const rect = stageRef.current.getBoundingClientRect();
+        const cx = focalClientX - (rect.left + rect.width / 2);
+        const cy = focalClientY - (rect.top + rect.height / 2);
+        nextPan = clampStagePan(
+          cx - (cx - prevPan.x) * ratio,
+          cy - (cy - prevPan.y) * ratio,
+          nextZoom
+        );
+      } else if (isStudioHandMode) {
+        const w = stageRef.current?.clientWidth || stageSize.width || 390;
+        const h = stageRef.current?.clientHeight || stageSize.height || 700;
+        if (nextZoom <= 1.02) {
+          // При отдалении (1.0× и ниже) показываем общий образ руки: пальцы с кольцами + запястье с браслетом
+          const handMetrics = computeStudioHandMetrics(w, h);
+          const wristYAtZeroPan =
+            h * 0.5 + (handMetrics.wristY - h * 0.5) * nextZoom;
+          const targetFullLookPanY =
+            nextZoom < 0.98
+              ? Math.round(h * 0.58 - wristYAtZeroPan)
+              : Math.min(0, Math.round(h * 0.6 - wristYAtZeroPan));
+          nextPan = clampStagePan(0, targetFullLookPanY, nextZoom);
         } else {
-          nextPan = clampStagePan(
-            prevPan.x * ratio,
-            prevPan.y * ratio,
-            nextZoom
-          );
+          const ratio = nextZoom / prevZoom;
+          const def = getDefaultStageView();
+          const basePanY = prevZoom <= 1.02 ? def.pan.y * (nextZoom / def.zoom) : prevPan.y * ratio;
+          nextPan = clampStagePan(prevPan.x * ratio, basePanY, nextZoom);
         }
+      } else if (nextZoom > 1) {
+        const ratio = nextZoom / prevZoom;
+        nextPan = clampStagePan(
+          prevPan.x * ratio,
+          prevPan.y * ratio,
+          nextZoom
+        );
       }
 
       stageZoomRef.current = nextZoom;
@@ -2689,33 +2764,50 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
       setStageZoom(nextZoom);
       setStagePan(nextPan);
     },
-    [clampStagePan]
+    [
+      clampStagePan,
+      getDefaultStageView,
+      isStudioHandMode,
+      stageMinZoom,
+      stageSize.height,
+      stageSize.width,
+    ]
   );
 
   const resetStageZoom = useCallback(() => {
-    stageZoomRef.current = 1;
-    stagePanRef.current = { x: 0, y: 0 };
+    const def = getDefaultStageView();
+    userAdjustedStageViewRef.current = false;
+    stageZoomRef.current = def.zoom;
+    stagePanRef.current = def.pan;
     stagePinchRef.current = null;
     stagePanGestureRef.current = null;
     activeStagePointersRef.current.clear();
-    setStageZoom(1);
-    setStagePan({ x: 0, y: 0 });
+    setStageZoom(def.zoom);
+    setStagePan(def.pan);
     setIsStageGesturing(false);
-  }, []);
+  }, [getDefaultStageView]);
 
-  // Сбрасываем зум сцены к 1.0x при смене режима, пресета, категории, изделия или пальца,
-  // чтобы масштаб никогда не «залипал» (например, на 3.2x) при примерке колец
+  // При смене режима, модели, переходе между кольцами и браслетами или смене пальца
+  // плавно приводим камеру в оптимальное положение (для браслетов — поднимаем запястье в центр)
   useEffect(() => {
     resetStageZoom();
   }, [
     sourceMode,
     studioPreset,
-    activeSlot,
-    useBraceletWristModel,
-    activeCatalogProduct?.id,
+    focusBraceletOnHand,
     ringFinger,
     resetStageZoom,
   ]);
+
+  // Когда реальная высота сцены уточняется после ресайза, сохраняем точное центрирование кисти/запястья
+  useEffect(() => {
+    if (!isStudioHandMode || userAdjustedStageViewRef.current) return;
+    const def = getDefaultStageView();
+    stageZoomRef.current = def.zoom;
+    stagePanRef.current = def.pan;
+    setStageZoom(def.zoom);
+    setStagePan(def.pan);
+  }, [isStudioHandMode, getDefaultStageView]);
 
   // Защита от «зависших» touch-поинтеров на мобильном браузере (blur / сворачивание / системный жест)
   useEffect(() => {
@@ -2775,6 +2867,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
       dragStateRef.current = null;
       setDraggingSlot(null);
       stagePanGestureRef.current = null;
+      userAdjustedStageViewRef.current = true;
 
       const midX = (pts[0].x + pts[1].x) / 2;
       const midY = (pts[0].y + pts[1].y) / 2;
@@ -2818,7 +2911,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
     ) {
       lastStageTapRef.current = null;
       singleStageTapRef.current = null;
-      if (stageZoomRef.current > 1.05) {
+      if (Math.abs(stageZoomRef.current - 1) > 0.05) {
         resetStageZoom();
       } else {
         applyStageZoom(2.0, e.clientX, e.clientY);
@@ -2829,7 +2922,11 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
       ? { time: now, x: e.clientX, y: e.clientY }
       : null;
 
-    if (stageZoomRef.current <= 1.02 && !testPackMode && activeSlot === 'RINGS') {
+    if (
+      (isStudioHandMode || stageZoomRef.current <= 1.05) &&
+      !testPackMode &&
+      activeSlot === 'RINGS'
+    ) {
       singleStageTapRef.current = {
         pointerId: e.pointerId,
         x: e.clientX,
@@ -2841,7 +2938,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
       singleStageTapRef.current = null;
     }
 
-    if (stageZoomRef.current > 1.02) {
+    if (stageZoomRef.current > 1.02 || isStudioHandMode) {
       try {
         e.currentTarget.setPointerCapture(e.pointerId);
       } catch {
@@ -2853,8 +2950,8 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
         startY: e.clientY,
         startPanX: stagePanRef.current.x,
         startPanY: stagePanRef.current.y,
+        moved: false,
       };
-      setIsStageGesturing(true);
     }
   };
 
@@ -2890,11 +2987,11 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
       const { startDist, startZoom, startPanX, startPanY, startMidX, startMidY } =
         stagePinchRef.current;
       const rawZoom = startZoom * (dist / startDist);
-      const nextZoom = Math.max(1, Math.min(2.4, rawZoom));
-      const snappedZoom = nextZoom <= 1.02 ? 1 : nextZoom;
+      const nextZoom = Math.max(stageMinZoom, Math.min(2.4, rawZoom));
+      const snappedZoom = Math.abs(nextZoom - 1) <= 0.025 ? 1 : nextZoom;
 
       let nextPan = { x: 0, y: 0 };
-      if (snappedZoom > 1 && stageRef.current) {
+      if ((snappedZoom > 1 || isStudioHandMode) && stageRef.current) {
         const rect = stageRef.current.getBoundingClientRect();
         const startRelX = startMidX - (rect.left + rect.width / 2);
         const startRelY = startMidY - (rect.top + rect.height / 2);
@@ -2918,9 +3015,18 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
     const panGesture = stagePanGestureRef.current;
     if (!panGesture || panGesture.pointerId !== e.pointerId) return;
 
+    const dx = e.clientX - panGesture.startX;
+    const dy = e.clientY - panGesture.startY;
+    if (!panGesture.moved) {
+      if (Math.hypot(dx, dy) < 6) return;
+      panGesture.moved = true;
+      userAdjustedStageViewRef.current = true;
+      setIsStageGesturing(true);
+    }
+
     const nextPan = clampStagePan(
-      panGesture.startPanX + (e.clientX - panGesture.startX),
-      panGesture.startPanY + (e.clientY - panGesture.startY),
+      panGesture.startPanX + dx,
+      panGesture.startPanY + dy,
       stageZoomRef.current
     );
     stagePanRef.current = nextPan;
@@ -2938,7 +3044,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
         !tap.moved &&
         !stagePinchRef.current &&
         !dragStateRef.current &&
-        stageZoomRef.current <= 1.02 &&
+        (isStudioHandMode || stageZoomRef.current <= 1.05) &&
         Date.now() - tap.time < 320 &&
         !testPackMode &&
         activeSlot === 'RINGS' &&
@@ -2946,9 +3052,18 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
       ) {
         const rect = stageRef.current.getBoundingClientRect();
         if (rect.width > 0 && rect.height > 0) {
-          const tapXPct = ((e.clientX - rect.left) / rect.width) * 100;
-          const tapYPct = ((e.clientY - rect.top) / rect.height) * 100;
-          if (sourceMode === 'STUDIO' && studioPreset === 'HAND' && !useBraceletWristModel) {
+          const z = Math.max(0.5, stageZoomRef.current);
+          const localX =
+            (e.clientX - rect.left - rect.width / 2 - stagePanRef.current.x) /
+              z +
+            rect.width / 2;
+          const localY =
+            (e.clientY - rect.top - rect.height / 2 - stagePanRef.current.y) /
+              z +
+            rect.height / 2;
+          const tapXPct = (localX / rect.width) * 100;
+          const tapYPct = (localY / rect.height) * 100;
+          if (sourceMode === 'STUDIO' && studioPreset === 'HAND') {
             const metrics = computeStudioHandMetrics(rect.width, rect.height);
             const hit = findClosestFingerAtStagePct(tapXPct, tapYPct, metrics.fingers, 14);
             if (hit && hit !== ringFingerRef.current) {
@@ -3037,7 +3152,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
     if (stagePinchRef.current || !dragStateRef.current || !stageRef.current) return;
     const { target, mode, clientX, clientY, origX, origY } = dragStateRef.current;
     const rect = stageRef.current.getBoundingClientRect();
-    const zoomFactor = Math.max(1, stageZoomRef.current);
+    const zoomFactor = Math.max(0.5, stageZoomRef.current);
     const dx = ((e.clientX - clientX) / (rect.width * zoomFactor)) * 100;
     const dy = ((e.clientY - clientY) / (rect.height * zoomFactor)) * 100;
 
@@ -3452,7 +3567,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
         slot,
         sourceMode,
         studioPreset,
-        useBraceletWristModel,
+        useBraceletWristModel: false,
         stageW,
         stageH,
         ringFinger,
@@ -3483,7 +3598,6 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
       faceAnchors,
       handAnchors,
       studioPreset,
-      useBraceletWristModel,
       ringFinger,
       getResolvedBraceletVisual,
       getResolvedEarringVisual,
@@ -3545,14 +3659,15 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
       src: string,
       boxHeightRatio = 1,
       objectPosY = 0.5,
-      objectPosX = 0.5
+      objectPosX = 0.5,
+      zoom = 1
     ) => {
       await new Promise<void>((resolve) => {
         const bg = new Image();
         bg.crossOrigin = 'anonymous';
         bg.onload = () => {
           const boxH = height * boxHeightRatio;
-          const sc = Math.max(width / bg.width, boxH / bg.height);
+          const sc = Math.max(width / bg.width, boxH / bg.height) * zoom;
           const drawW = bg.width * sc;
           const drawH = bg.height * sc;
           ctx.save();
@@ -3586,13 +3701,6 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
 
     if (sourceMode === 'PHOTO' && uploadedPhoto) {
       await drawCoverImage(uploadedPhoto);
-    } else if (useBraceletWristModel) {
-      await drawCoverImage(
-        STUDIO_MODEL_IMAGES.WRIST,
-        1,
-        STUDIO_WRIST_OBJECT_POS_Y,
-        STUDIO_WRIST_OBJECT_POS_X
-      );
     } else if (studioPreset === 'HAND') {
       await drawCoverImage(
         STUDIO_MODEL_IMAGES.HAND,
@@ -3691,10 +3799,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
           let mH = 0;
           let boxHeightRatio = 1;
           if (sourceMode === 'STUDIO') {
-            if (useBraceletWristModel) {
-              mW = STUDIO_WRIST_NATURAL_W;
-              mH = STUDIO_WRIST_NATURAL_H;
-            } else if (studioPreset === 'HAND') {
+            if (studioPreset === 'HAND') {
               mW = STUDIO_HAND_NATURAL_W;
               mH = STUDIO_HAND_NATURAL_H;
               boxHeightRatio = STUDIO_HAND_BOX_HEIGHT_RATIO;
@@ -4403,8 +4508,18 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
         onPointerDown={handleStagePointerDown}
         onPointerMove={handleStagePointerMove}
         onWheel={handleStageWheel}
+        style={
+          isStudioHandMode
+            ? {
+                background:
+                  'radial-gradient(ellipse at 50% 38%, #9B8A78 0%, #897867 56%, #6F6051 100%)',
+              }
+            : undefined
+        }
         className={`absolute inset-0 w-full h-full touch-none ${
-          stageZoom > 1.02 ? 'cursor-grab active:cursor-grabbing' : ''
+          stageZoom > 1.02 || isStudioHandMode
+            ? 'cursor-grab active:cursor-grabbing'
+            : ''
         }`}
       >
         {/* Zoomable & Pannable Scene Container (Background + AR Layers locked together) */}
@@ -4414,7 +4529,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
             transformOrigin: '50% 50%',
           }}
           className={`absolute inset-0 w-full h-full will-change-transform ${
-            isStageGesturing ? '' : 'transition-transform duration-150 ease-out'
+            isStageGesturing ? '' : 'transition-transform duration-300 ease-out'
           }`}
         >
         {/* Background: Uploaded User Photo (or dimmed reference backdrop while waiting for user photo) */}
@@ -4447,25 +4562,13 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
 
         {/* Background: Photorealistic Editorial Studio Model */}
         {sourceMode === 'STUDIO' &&
-          (useBraceletWristModel ? (
-            <img
-              ref={studioBgImgRef}
-              src={STUDIO_MODEL_IMAGES.WRIST}
-              alt="WRIST"
-              referrerPolicy="no-referrer"
-              onLoad={(e) => sampleAmbientFromSource(e.currentTarget, 56, 40, false)}
-              style={{
-                objectPosition: `${Math.round(STUDIO_WRIST_OBJECT_POS_X * 100)}% ${Math.round(STUDIO_WRIST_OBJECT_POS_Y * 100)}%`,
-              }}
-              className="absolute inset-0 w-full h-full object-cover"
-            />
-          ) : studioPreset === 'HAND' ? (
+          (studioPreset === 'HAND' ? (
             <img
               ref={studioBgImgRef}
               src={STUDIO_MODEL_IMAGES.HAND}
               alt="HAND"
               referrerPolicy="no-referrer"
-              onLoad={(e) => sampleAmbientFromSource(e.currentTarget, 58, 43, false)}
+              onLoad={(e) => sampleAmbientFromSource(e.currentTarget, 55, 36, false)}
               style={{
                 objectPosition: `${Math.round(STUDIO_HAND_OBJECT_POS_X * 100)}% ${Math.round(STUDIO_HAND_OBJECT_POS_Y * 100)}%`,
               }}
@@ -4966,12 +5069,28 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
       {!cameraCaptureOpen && !isPhotoPrepState && (
       <div
         className={`absolute right-2 z-20 flex flex-col items-center gap-1 pointer-events-auto transition-all duration-200 ${
-          cleanView ? 'top-11' : 'top-[96px]'
+          cleanView
+            ? 'top-11'
+            : !testPackMode && activeSlot === 'RINGS'
+              ? 'top-[128px]'
+              : !testPackMode &&
+                  activeChainLengthMeta &&
+                  (sourceMode === 'PHOTO' || studioPreset !== 'HAND')
+                ? 'top-[150px]'
+                : 'top-[102px]'
         }`}
       >
         <button
           type="button"
-          onClick={() => applyStageZoom(stageZoomRef.current + 0.4)}
+          onClick={() => {
+            const cur = stageZoomRef.current;
+            const step = isStudioHandMode && cur < 0.98 ? 0.3 : 0.35;
+            const next =
+              isStudioHandMode && cur < 0.98 && cur + step >= 0.94
+                ? 1
+                : cur + step;
+            applyStageZoom(next);
+          }}
           disabled={stageZoom >= 2.39}
           aria-label={lang === 'UA' ? 'Збільшити' : 'Увеличить'}
           title={lang === 'UA' ? 'Збільшити' : 'Увеличить'}
@@ -4980,7 +5099,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
           <ZoomIn className="w-3.5 h-3.5" />
         </button>
 
-        {stageZoom > 1.03 && (
+        {Math.abs(stageZoom - getDefaultStageView().zoom) > 0.04 && (
           <button
             type="button"
             onClick={resetStageZoom}
@@ -4994,8 +5113,14 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
 
         <button
           type="button"
-          onClick={() => applyStageZoom(stageZoomRef.current - 0.4)}
-          disabled={stageZoom <= 1.02}
+          onClick={() => {
+            const cur = stageZoomRef.current;
+            const step = isStudioHandMode && cur <= 1.05 ? 0.24 : 0.35;
+            const next =
+              cur > 1.05 && cur - step <= 1.08 ? 1 : cur - step;
+            applyStageZoom(next);
+          }}
+          disabled={stageZoom <= stageMinZoom + 0.02}
           aria-label={lang === 'UA' ? 'Зменшити' : 'Уменьшить'}
           title={lang === 'UA' ? 'Зменшити' : 'Уменьшить'}
           className="w-7 h-7 rounded-full bg-black/52 backdrop-blur-md border border-white/15 flex items-center justify-center text-[#F5F2EC] hover:border-[#E5C57B] hover:text-[#E5C57B] disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
@@ -5029,63 +5154,12 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
         <div className="flex items-center justify-between gap-1">
           {!cleanView ? (
             <div className="flex items-center gap-1 pointer-events-auto min-w-0">
-              {/* Offline | AI Pill (long-press 700ms opens hidden /admin on mobile) */}
-              <div
-                onPointerDown={() => {
-                  if (!onLongPressAdmin) return;
-                  if (adminLongPressTimerRef.current) {
-                    window.clearTimeout(adminLongPressTimerRef.current);
-                  }
-                  adminLongPressTimerRef.current = window.setTimeout(() => {
-                    onLongPressAdmin();
-                  }, 700);
-                }}
-                onPointerUp={() => {
-                  if (adminLongPressTimerRef.current) {
-                    window.clearTimeout(adminLongPressTimerRef.current);
-                    adminLongPressTimerRef.current = null;
-                  }
-                }}
-                onPointerLeave={() => {
-                  if (adminLongPressTimerRef.current) {
-                    window.clearTimeout(adminLongPressTimerRef.current);
-                    adminLongPressTimerRef.current = null;
-                  }
-                }}
-                onPointerCancel={() => {
-                  if (adminLongPressTimerRef.current) {
-                    window.clearTimeout(adminLongPressTimerRef.current);
-                    adminLongPressTimerRef.current = null;
-                  }
-                }}
-                className="inline-flex items-center p-0.5 rounded-full bg-black/55 backdrop-blur-md border border-white/15"
-              >
-                <button
-                  type="button"
-                  onClick={() => setEngineMode('OFFLINE_AR')}
-                  className={`px-1.5 py-0.5 rounded-full text-[9.5px] leading-tight font-semibold transition-colors whitespace-nowrap ${
-                    engineMode === 'OFFLINE_AR'
-                      ? 'bg-[#E5C57B] text-[#14120E]'
-                      : 'text-[#ECE8E1]'
-                  }`}
-                >
-                  {t(lang, 'arOffline')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setEngineMode('AI_PHOTOREAL')}
-                  className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[9.5px] leading-tight font-semibold transition-colors whitespace-nowrap ${
-                    engineMode === 'AI_PHOTOREAL'
-                      ? 'bg-[#E5C57B] text-[#14120E]'
-                      : 'text-[#E5C57B]'
-                  }`}
-                >
-                  <Sparkles className="w-2.5 h-2.5" />
-                  <span>{t(lang, 'arAi')}</span>
-                </button>
-              </div>
+              {/* Brand Wordmark LoveLook */}
+              <span className="inline-flex items-center h-[23px] px-2.5 rounded-full bg-black/52 backdrop-blur-md border border-[#E5C57B]/30 font-serif text-[13px] leading-none font-semibold tracking-tight text-[#E5C57B] whitespace-nowrap shrink-0 select-none">
+                LoveLook
+              </span>
 
-              {/* Language Switcher RU | UA */}
+              {/* Language Switcher UA | RU */}
               <div className="inline-flex items-center p-0.5 rounded-full bg-black/55 backdrop-blur-md border border-white/15">
                 {(['UA', 'RU'] as AppLanguage[]).map((code) => (
                   <button

@@ -16,6 +16,7 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { OrdersAndAdminScreen } from './components/OrdersAndAdminScreen';
 import { ProductDetailScreen } from './components/ProductDetailScreen';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { PWAInstallBanner } from './components/PWAInstallBanner';
 import { SupabaseAdminScreen } from './components/SupabaseAdminScreen';
 import { ThemeToggleButton } from './components/ThemeToggleButton';
 import { useCatalog } from './hooks/useCatalog';
@@ -131,7 +132,7 @@ export default function App() {
   });
 
   useEffect(() => {
-    document.title = 'LoveLook — Бутик прикрас та студія AR-примірки';
+    document.title = 'LoveLook — Прикраси з віртуальною приміркою';
     document.documentElement.lang = lang === 'RU' ? 'ru' : 'uk';
     const descMeta = document.querySelector('meta[name="description"]');
     if (descMeta) {
@@ -264,8 +265,6 @@ export default function App() {
     Record<string, ArLayerValidationState>
   >({});
   const [toast, setToast] = useState<string | null>(null);
-  const headerLongPressTimerRef = useRef<number | null>(null);
-  const headerLongPressTriggeredRef = useRef(false);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -288,24 +287,6 @@ export default function App() {
     setIsAdminRoute(false);
     void refreshSupabaseCatalog();
   }, [refreshSupabaseCatalog]);
-
-  const startHeaderLongPress = useCallback(() => {
-    if (headerLongPressTimerRef.current) {
-      window.clearTimeout(headerLongPressTimerRef.current);
-    }
-    headerLongPressTriggeredRef.current = false;
-    headerLongPressTimerRef.current = window.setTimeout(() => {
-      headerLongPressTriggeredRef.current = true;
-      openSupabaseAdmin();
-    }, 700);
-  }, [openSupabaseAdmin]);
-
-  const cancelHeaderLongPress = useCallback(() => {
-    if (headerLongPressTimerRef.current) {
-      window.clearTimeout(headerLongPressTimerRef.current);
-      headerLongPressTimerRef.current = null;
-    }
-  }, []);
 
   const clearOrderDeepLink = useCallback(() => {
     setDeepLinkOrder('');
@@ -335,9 +316,8 @@ export default function App() {
     window.addEventListener('popstate', onPopState);
     return () => {
       window.removeEventListener('popstate', onPopState);
-      cancelHeaderLongPress();
     };
-  }, [cancelHeaderLongPress]);
+  }, []);
 
   // Persist guest favorites & cart in localStorage
   useEffect(() => {
@@ -868,19 +848,10 @@ export default function App() {
         }`}
       >
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
-          {/* Champagne Gold Serif Wordmark (hidden long-press opens /admin) */}
+          {/* Champagne Gold Serif Wordmark */}
           <button
             type="button"
-            onPointerDown={startHeaderLongPress}
-            onPointerUp={cancelHeaderLongPress}
-            onPointerLeave={cancelHeaderLongPress}
-            onPointerCancel={cancelHeaderLongPress}
-            onContextMenu={(e) => e.preventDefault()}
             onClick={() => {
-              if (headerLongPressTriggeredRef.current) {
-                headerLongPressTriggeredRef.current = false;
-                return;
-              }
               setDetailProductId(null);
               setActiveTab('CATALOG');
             }}
@@ -1046,7 +1017,6 @@ export default function App() {
                   onOrderSet={(items) => void handleOrderSet(items)}
                   onRecordTriedProduct={recordRecentlyTried}
                   onNotify={showToast}
-                  onLongPressAdmin={openSupabaseAdmin}
                   onCameraCaptureOpenChange={setArCameraCaptureOpen}
                 />
               )}
@@ -1415,6 +1385,7 @@ export default function App() {
         </div>
       )}
 
+      <PWAInstallBanner lang={lang} hidden={arCameraCaptureOpen} />
       <OfflineIndicator lang={lang} />
     </div>
   );

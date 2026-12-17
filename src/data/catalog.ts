@@ -6,8 +6,8 @@ export const HERO_BANNER_IMAGE =
 export const STUDIO_MODEL_IMAGES = {
   PORTRAIT: '/src/assets/images/studio_model_portrait_ref_1797070990516.jpg',
   DECOLLETE: '/src/assets/images/studio_model_neck_1797063760711.jpg',
-  HAND: '/src/assets/images/studio_model_ring_hand_1797280994433.jpg',
-  WRIST: '/src/assets/images/studio_model_bracelet_wrist_1797156054294.jpg',
+  HAND: '/src/assets/images/studio_model_hand_extended_1797541306128.jpg',
+  WRIST: '/src/assets/images/studio_model_hand_extended_1797541306128.jpg',
 } as const;
 
 export const PHOTO_POSE_EXAMPLE_IMAGES = {

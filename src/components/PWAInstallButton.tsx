@@ -61,6 +61,23 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ lang }) => {
               </button>
             </div>
 
+            {/* Home screen icon preview */}
+            <div className="mt-4 flex items-center gap-3.5 rounded-2xl bg-[#FAF7F2] dark:bg-[#16141C] border border-[#E5DDD0] dark:border-[#2E2A38] p-3">
+              <div className="flex flex-col items-center gap-1 shrink-0">
+                <img
+                  src="/pwa-192x192.png"
+                  alt="LoveLook"
+                  className="w-14 h-14 rounded-2xl border border-[#D9B77A]/50 shadow-md bg-[#121316]"
+                />
+                <span className="text-[10px] font-medium text-[#18161B] dark:text-[#F6F1E9]">
+                  LoveLook
+                </span>
+              </div>
+              <p className="text-xs text-[#5D5863] dark:text-[#B5AEB8] leading-relaxed">
+                {t(lang, 'pwaIconPreviewHint')}
+              </p>
+            </div>
+
             {isIOS ? (
               <ol className="mt-5 space-y-3 text-sm text-[#5D5863] dark:text-[#B5AEB8] leading-relaxed">
                 <li className="flex items-start gap-3">

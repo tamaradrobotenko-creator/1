@@ -23,7 +23,7 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: '/',
-          name: 'LoveLook — Бутик прикрас та студія AR-примірки',
+          name: 'LoveLook — Прикраси з віртуальною приміркою',
           short_name: 'LoveLook',
           description:
             'LoveLook — онлайн-бутик ювелірних прикрас і студія віртуальної примірки з миттєвим підбором образів та зручним оформленням замовлення в Україні.',
@@ -60,6 +60,7 @@ export default defineConfig(() => {
           clientsClaim: true,
           cleanupOutdatedCaches: true,
           maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
+          navigateFallbackDenylist: [/^\/__\/auth\//, /^\/api\//],
           globPatterns: ['**/*.{js,css,html,ico,png,jpg,svg,woff,woff2}'],
           runtimeCaching: [
             {

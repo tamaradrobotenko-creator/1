@@ -370,6 +370,10 @@ const DICTIONARY = {
     pwaAndroidInstallLabel: '«Установить приложение»',
     pwaAndroidOrLabel: 'или',
     pwaAndroidAddHomeLabel: '«Добавить на главный экран»',
+    pwaBannerBadge: 'Приложение',
+    pwaBannerSubtitle: 'Установите на главный экран для быстрой AR-примерки',
+    pwaBannerInstallCta: 'Установить',
+    pwaIconPreviewHint: 'Так ярлык будет выглядеть на экране телефона',
     checkoutSignInHint:
       'Для оформления заказа войдите через Google — ваша корзина и данные доставки сохранятся автоматически.',
     signInAndOrder: 'Войти через Google для заказа',
@@ -686,6 +690,10 @@ const DICTIONARY = {
     pwaAndroidInstallLabel: '«Встановити застосунок»',
     pwaAndroidOrLabel: 'або',
     pwaAndroidAddHomeLabel: '«Додати на головний екран»',
+    pwaBannerBadge: 'Додаток',
+    pwaBannerSubtitle: 'Встановіть на головний екран для швидкої AR-примірки',
+    pwaBannerInstallCta: 'Встановити',
+    pwaIconPreviewHint: 'Так ярлик виглядатиме на екрані телефона',
     checkoutSignInHint:
       'Для оформлення замовлення увійдіть через Google — ваш кошик і дані доставки збережуться автоматично.',
     signInAndOrder: 'Увійти через Google для замовлення',
@@ -1002,6 +1010,10 @@ const DICTIONARY = {
     pwaAndroidInstallLabel: '"Install app"',
     pwaAndroidOrLabel: 'or',
     pwaAndroidAddHomeLabel: '"Add to Home screen"',
+    pwaBannerBadge: 'App',
+    pwaBannerSubtitle: 'Add to your home screen for instant AR try-on',
+    pwaBannerInstallCta: 'Install',
+    pwaIconPreviewHint: 'How the app icon appears on your home screen',
     checkoutSignInHint:
       'Sign in with Google to place your order — your bag and delivery details will be preserved.',
     signInAndOrder: 'Sign in with Google to Order',

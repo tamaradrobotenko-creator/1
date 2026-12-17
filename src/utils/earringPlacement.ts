@@ -178,16 +178,17 @@ export interface StudioHandMetrics {
   fingers: Record<RingFingerId, StudioFingerAnchor>;
 }
 
-export const STUDIO_HAND_NATURAL_W = 896;
-export const STUDIO_HAND_NATURAL_H = 1200;
+export const STUDIO_HAND_NATURAL_W = 768;
+export const STUDIO_HAND_NATURAL_H = 1376;
 export const STUDIO_HAND_BOX_HEIGHT_RATIO = 1;
 export const STUDIO_HAND_OBJECT_POS_X = 0.5;
 export const STUDIO_HAND_OBJECT_POS_Y = 0.36;
 
 export const STUDIO_WRIST_NATURAL_W = 896;
 export const STUDIO_WRIST_NATURAL_H = 1200;
-export const STUDIO_WRIST_OBJECT_POS_X = 0.72;
-export const STUDIO_WRIST_OBJECT_POS_Y = 0.35;
+export const STUDIO_WRIST_OBJECT_POS_X = 0.5;
+export const STUDIO_WRIST_OBJECT_POS_Y = 1;
+export const STUDIO_WRIST_ZOOM = 1.56;
 
 export const STUDIO_PORTRAIT_NATURAL_W = 768;
 export const STUDIO_PORTRAIT_NATURAL_H = 1376;
@@ -424,71 +425,14 @@ export function computeStudioNeckMetrics(
 }
 
 /**
- * Computes exact rendered wrist & ring coordinates on the dedicated dorsal bare-wrist
- * bracelet studio model (studio_model_bracelet_wrist, 896x1200, full-bleed cover).
- * Keeps the wrist centered in the open upper half (~41-43% from top) at all screen ratios.
+ * Unified studio wrist & hand metrics — delegates directly to computeStudioHandMetrics
+ * on the upright bare hand + wrist studio model (studio_model_ring_hand_1797280994433.jpg).
  */
 export function computeStudioBraceletWristMetrics(
   stageW: number,
   stageH: number
 ): StudioHandMetrics {
-  const safeW = Math.max(1, stageW);
-  const safeH = Math.max(1, stageH);
-
-  const coverScale = Math.max(
-    safeW / STUDIO_WRIST_NATURAL_W,
-    safeH / STUDIO_WRIST_NATURAL_H
-  );
-  const renderedW = STUDIO_WRIST_NATURAL_W * coverScale;
-  const renderedH = STUDIO_WRIST_NATURAL_H * coverScale;
-  const offsetX = (safeW - renderedW) * STUDIO_WRIST_OBJECT_POS_X;
-  const offsetY = (safeH - renderedH) * STUDIO_WRIST_OBJECT_POS_Y;
-
-  // Measured anatomy on studio_model_bracelet_wrist (896x1200):
-  // Slender dorsal wrist runs diagonally from hand (bottom-left) to forearm (top-right).
-  // Wrist center at (0.565, 0.405), perpendicular wrist width ~19.4% of image width,
-  // perpendicular wrist cross-section angle +29.5 deg (top-left to bottom-right).
-  const wristX = offsetX + 0.565 * renderedW;
-  const wristY = offsetY + 0.405 * renderedH;
-  const wristWidthPx = 0.194 * renderedW;
-  const wristAngleDeg = 29.5;
-
-  // Ring finger base on the same dorsal hand model
-  const makeFinger = (
-    nx: number,
-    ny: number,
-    widthFrac: number,
-    angleDeg: number
-  ): StudioFingerAnchor => ({
-    xPct: ((offsetX + nx * renderedW) / safeW) * 100,
-    yPct: ((offsetY + ny * renderedH) / safeH) * 100,
-    widthPx: widthFrac * renderedW,
-    angleDeg,
-  });
-
-  const fingers: Record<RingFingerId, StudioFingerAnchor> = {
-    index: makeFinger(0.32, 0.62, 0.08, 18),
-    middle: makeFinger(0.37, 0.66, 0.082, 19),
-    ring: makeFinger(0.425, 0.71, 0.075, 20),
-    pinky: makeFinger(0.48, 0.76, 0.064, 23),
-  };
-
-  return {
-    boxHeightRatio: 1,
-    objectPosY: STUDIO_WRIST_OBJECT_POS_Y,
-    wristX,
-    wristY,
-    wristXPct: (wristX / safeW) * 100,
-    wristYPct: (wristY / safeH) * 100,
-    wristWidthPx,
-    wristAngleDeg,
-    ringXPct: fingers.ring.xPct,
-    ringYPct: fingers.ring.yPct,
-    ringWidthPx: fingers.ring.widthPx,
-    ringAngleDeg: fingers.ring.angleDeg,
-    pxPerMm: fingers.middle.widthPx / 17.5,
-    fingers,
-  };
+  return computeStudioHandMetrics(stageW, stageH);
 }
 
 /**
@@ -525,20 +469,22 @@ export function computeStudioHandMetrics(
     angleDeg,
   });
 
-  // Pixel-measured directly on studio_model_ring_hand_1797280994433.jpg (896x1200):
+  // Pixel-measured directly on studio_model_hand_extended_1797541306128.jpg (768x1376):
   // Строгая калибровка видимой ширины кожи проксимальной фаланги каждого пальца,
   // чтобы 3D-кольцо точно соответствовало толщине пальца и никогда не задевало соседние пальцы.
   const fingers: Record<RingFingerId, StudioFingerAnchor> = {
-    index: makeFinger(0.38, 0.435, 0.088, -3.8),
-    middle: makeFinger(0.498, 0.43, 0.086, -0.5),
-    ring: makeFinger(0.603, 0.455, 0.079, 2.2),
-    pinky: makeFinger(0.713, 0.486, 0.064, 10.5),
+    index: makeFinger(0.392, 0.292, 0.089, -2.6),
+    middle: makeFinger(0.498, 0.288, 0.085, -0.3),
+    ring: makeFinger(0.59, 0.305, 0.08, 2.9),
+    pinky: makeFinger(0.691, 0.328, 0.068, 8.7),
   };
 
-  // Wrist fallback on the same dorsal hand model
-  const wristX = offsetX + 0.505 * renderedW;
-  const wristY = offsetY + 0.86 * renderedH;
-  const wristWidthPx = 0.29 * renderedW;
+  // Exact bare wrist calibration on studio_model_hand_extended_1797541306128.jpg (768x1376):
+  // Slender cylindrical bare wrist sits cleanly at (0.512, 0.660), width ~26.0% of image width,
+  // with crisp bare forearm continuing all the way down to y = 1.00.
+  const wristX = offsetX + 0.512 * renderedW;
+  const wristY = offsetY + 0.66 * renderedH;
+  const wristWidthPx = 0.26 * renderedW;
   const wristAngleDeg = 0;
 
   return {

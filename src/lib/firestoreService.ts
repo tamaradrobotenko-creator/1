@@ -423,8 +423,21 @@ export async function signInWithGoogleSmart(): Promise<{
   errorMessage?: string;
 }> {
   if (shouldUseRedirectDirectly()) {
-    await signInWithRedirect(auth, googleProvider);
-    return { user: null, redirected: true };
+    try {
+      await signInWithRedirect(auth, googleProvider);
+      return { user: null, redirected: true };
+    } catch (err) {
+      const code =
+        typeof err === 'object' && err && 'code' in err
+          ? String((err as { code: unknown }).code)
+          : 'auth/unknown';
+      return {
+        user: null,
+        errorCode: code,
+        errorMessage:
+          err instanceof Error ? err.message : 'Ошибка входа через Google',
+      };
+    }
   }
 
   try {
@@ -440,8 +453,23 @@ export async function signInWithGoogleSmart(): Promise<{
       code === 'auth/popup-blocked' ||
       code === 'auth/operation-not-supported-in-this-environment'
     ) {
-      await signInWithRedirect(auth, googleProvider);
-      return { user: null, redirected: true };
+      try {
+        await signInWithRedirect(auth, googleProvider);
+        return { user: null, redirected: true };
+      } catch (redirectErr) {
+        const redirectCode =
+          typeof redirectErr === 'object' && redirectErr && 'code' in redirectErr
+            ? String((redirectErr as { code: unknown }).code)
+            : 'auth/unknown';
+        return {
+          user: null,
+          errorCode: redirectCode,
+          errorMessage:
+            redirectErr instanceof Error
+              ? redirectErr.message
+              : 'Ошибка входа через Google',
+        };
+      }
     }
 
     return {
