@@ -1,3 +1,4 @@
+import { arUrls, earPlan, earVisual, placeEars } from '../lib/earringSides';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -1462,6 +1463,8 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
     };
   }, []);
 
+  const [studioEar, setStudioEar] = useState<'L' | 'R'>('L');
+  const wornPlan = wornSlots.EARRINGS && earPlan(wornSlots.EARRINGS);
   const wornEarring = wornSlots.EARRINGS;
   useEffect(() => {
     const targets: CatalogProduct[] = [];
@@ -1476,6 +1479,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
     if (targets.length === 0) return;
 
     for (const prod of targets) {
+      if (earPlan(prod)) continue;
       const rawUrl =
         prod.tryonSpriteUrl || prod.arContract?.layers?.primary || '';
       if (!rawUrl) continue;
@@ -1504,6 +1508,8 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
       rawSpriteUrl: string,
       side: 'L' | 'R' = 'L'
     ) => {
+      const prepared = earVisual(product, side);
+      if (prepared) return prepared;
       const hasEntry = Object.prototype.hasOwnProperty.call(
         normalizedEarrings,
         rawSpriteUrl
@@ -3717,7 +3723,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
       }
     ) => {
       const rawSpriteUrl =
-        product.tryonSpriteUrl || product.arContract?.layers?.primary || '';
+        arUrls(product)[0];
       const activeFace =
         anchorOverride && 'face' in anchorOverride
           ? anchorOverride.face
@@ -3780,7 +3786,9 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
             })()
           : undefined;
 
-      return computeJewelryPlacements({
+      const plan = earPlan(product);
+      const referenceRight = plan?.R && (!plan.L || studioEar === 'R');
+      const placements = computeJewelryPlacements({
         slot,
         sourceMode,
         studioPreset,
@@ -3801,7 +3809,8 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
         },
         spriteMeta: {
           ringAspect: resolvedRingAspect,
-          earringLeftAspect: resolvedEarringLeftAspect,
+          earringLeftAspect: referenceRight && (sourceMode === 'STUDIO' || !activeFace)
+            ? resolvedEarringRightAspect : resolvedEarringLeftAspect,
           earringRightAspect: resolvedEarringRightAspect,
           braceletBaseAngleDeg: resolvedBraceletBaseAngle,
         },
@@ -3812,8 +3821,10 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
         studioWristSilhouette,
         braceletCalibration: braceletCal,
       });
+      return plan ? placeEars(product, placements, studioEar, stageSize.width || stageW, stageSize.height || stageH) : placements;
     },
     [
+      studioEar, stageSize.width, stageSize.height,
       sourceMode,
       faceAnchors,
       handAnchors,
@@ -3982,7 +3993,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
       for (const { slot, product } of visibleWornEntries) {
         const contract = product.arContract;
         const rawPrimaryUrl =
-          product.tryonSpriteUrl || contract?.layers?.primary;
+          arUrls(product)[0];
         if (arValidity[product.id] !== 'valid' || !rawPrimaryUrl) continue;
         const braceletVisual =
           slot === 'BRACELETS'
@@ -4929,7 +4940,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
           visibleWornEntries.flatMap(({ slot, product }) => {
             const contract = product.arContract;
             const rawSpriteSrc =
-              product.tryonSpriteUrl || contract?.layers?.primary || '';
+              arUrls(product)[0];
             const validLayer =
               arValidity[product.id] === 'valid' && Boolean(rawSpriteSrc);
             if (!validLayer || !contract) return [];
@@ -5715,6 +5726,14 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
               >
                 {t(lang, 'arStudioModel')}
               </button>
+              {wornPlan?.L && wornPlan.R && (sourceMode === 'STUDIO' || wornPlan.single || !faceAnchors) && (
+                <button type="button" className="px-3 py-2 rounded-full bg-black/60 text-white"
+                  onClick={() => setStudioEar(prev => prev === 'L' ? 'R' : 'L')}>
+                  {lang === 'RU' ? (studioEar === 'L' ? 'Левое ухо ⇄' : 'Правое ухо ⇄')
+                    : lang === 'EN' ? (studioEar === 'L' ? 'Left ear ⇄' : 'Right ear ⇄')
+                    : studioEar === 'L' ? 'Ліве вухо ⇄' : 'Праве вухо ⇄'}
+                </button>
+              )}
 
               <button
                 type="button"

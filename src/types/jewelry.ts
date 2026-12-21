@@ -184,6 +184,7 @@ export interface CatalogProduct {
   fasteningTypeUa?: string;
   fasteningTypeRu?: string;
   pairConfig?: string;
+  earringCalibration?: Record<string, unknown>;
   ringSizeMode?: string;
   ringSizingStandard?: 'standard_diameter' | 'supplier_table';
   ringMinDiameterMm?: number;

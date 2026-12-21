@@ -1,3 +1,4 @@
+import { calibration } from '../lib/earringSides';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -959,6 +960,11 @@ export const SmartProductStudio: React.FC<SmartProductStudioProps> = ({
         }
         if (typeof p.pair_config === 'string' && p.pair_config) {
           setPairConfig(p.pair_config as EarringPairConfig);
+          const saved = p.ar_calibration as Record<string, unknown> | undefined;
+          if (saved?.main) setMainCal(calibration(saved.main));
+          setLeftCal(calibration(saved?.left));
+          setRightCal(calibration(saved?.right));
+          setMirroredConfirmed(p.ar_mirrored_confirmed === true);
         }
         if (typeof p.attachment_type === 'string' && p.attachment_type) {
           setAttachmentType(p.attachment_type as PendantAttachmentType);
@@ -1627,9 +1633,11 @@ export const SmartProductStudio: React.FC<SmartProductStudioProps> = ({
     };
 
     if (arActiveSide === 'left') {
+      setMirroredConfirmed(false);
       updateSide(setArLeftUrl, setArLeftSource, setArLeftContentHash);
       setLeftMirroredFromRight(false);
     } else if (arActiveSide === 'right') {
+      setMirroredConfirmed(false);
       updateSide(setArRightUrl, setArRightSource, setArRightContentHash);
     } else {
       updateSide(setArPrimaryUrl, setArPrimarySource, setArPrimaryContentHash);
@@ -1712,7 +1720,9 @@ export const SmartProductStudio: React.FC<SmartProductStudioProps> = ({
       const mirroredHash = await computeDataUrlContentHash(mirrored);
       setArLeftUrl(mirrored);
       setArLeftContentHash(mirroredHash);
-      setArLeftSource(arRightSource || arRightUrl);
+      setArLeftSource(mirrored);
+      setLeftCal({ ...rightCal, anchorX: 1 - rightCal.anchorX,
+        rotationDeg: -rightCal.rotationDeg, offsetX: -rightCal.offsetX });
       setLeftMirroredFromRight(true);
       setMirroredConfirmed(false);
       setArNotice(

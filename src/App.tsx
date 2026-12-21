@@ -1,3 +1,4 @@
+import { arUrls, earPlan, hasAspect, measureEar } from './lib/earringSides';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import {
@@ -463,54 +464,24 @@ export default function App() {
     };
   }, [authState?.uid, authState?.isAdmin]);
 
-  // 5. Strictly validate arContract.layers.primary transparent PNGs for all loaded products
+  // Validate every required asset before enabling try-on.
   useEffect(() => {
-    if (products.length === 0) return;
     let cancelled = false;
-
-    const toCheck: Array<{ id: string; url: string }> = [];
-    setArValidity((prev) => {
-      let changed = false;
-      const next: Record<string, ArLayerValidationState> = { ...prev };
-      for (const p of products) {
-        const arUrl =
-          p.arContract?.layers?.primary ||
-          p.tryonSpriteUrl ||
-          p.tryonSpriteLeftUrl ||
-          p.tryonSpriteRightUrl ||
-          '';
-        const cached = getCachedArLayerState(arUrl);
-        if (next[p.id] !== cached) {
-          // Keep already-validated state if we already know it's valid
-          if (next[p.id] === 'valid' && cached === 'checking') continue;
-          next[p.id] = cached;
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-
+    const initial: Record<string, ArLayerValidationState> = {};
     for (const p of products) {
-      const primaryUrl =
-        p.arContract?.layers?.primary ||
-        p.tryonSpriteUrl ||
-        p.tryonSpriteLeftUrl ||
-        p.tryonSpriteRightUrl ||
-        '';
-      if (!primaryUrl) continue;
-      if (getCachedArLayerState(primaryUrl) !== 'checking') continue;
-      toCheck.push({ id: p.id, url: primaryUrl });
-    }
-
-    for (const item of toCheck) {
-      void validateArPrimaryLayer(item.url).then((state) => {
-        if (cancelled) return;
-        setArValidity((prev) =>
-          prev[item.id] === state ? prev : { ...prev, [item.id]: state }
-        );
+      const urls = arUrls(p);
+      const sided = Boolean(earPlan(p));
+      const states = urls.map(url => url ? getCachedArLayerState(url) : 'invalid');
+      initial[p.id] = states.includes('invalid') ? 'invalid'
+        : states.includes('checking') || (sided && !urls.every(hasAspect)) ? 'checking' : 'valid';
+      if (initial[p.id] !== 'checking') continue;
+      void Promise.all(urls.map(async url =>
+        await validateArPrimaryLayer(url) === 'valid' && (!sided || await measureEar(url))
+      )).then(results => {
+        if (!cancelled) setArValidity(prev => ({ ...prev, [p.id]: results.every(Boolean) ? 'valid' : 'invalid' }));
       });
     }
-
+    setArValidity(initial);
     return () => {
       cancelled = true;
     };

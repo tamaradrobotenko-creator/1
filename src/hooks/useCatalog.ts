@@ -57,6 +57,7 @@ export interface CatalogProduct {
   fastening_type_ua?: string | null;
   fastening_type_ru?: string | null;
   pair_config?: string | null;
+  ar_calibration?: Record<string, unknown>;
   ring_size_mode?: string | null;
   ring_sizing_standard?: string | null;
   ring_min_diameter_mm?: number | null;
@@ -153,6 +154,7 @@ export function useCatalog(category?: string) {
           fastening_type_ua: row.fastening_type_ua ?? null,
           fastening_type_ru: row.fastening_type_ru ?? null,
           pair_config: row.pair_config ?? null,
+          ar_calibration: row.ar_calibration ?? undefined,
           ring_size_mode: row.ring_size_mode ?? null,
           ring_sizing_standard: row.ring_sizing_standard ?? null,
           ring_min_diameter_mm:

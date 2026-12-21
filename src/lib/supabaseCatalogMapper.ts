@@ -412,6 +412,7 @@ export function mapSupabaseProductToApp(
     fasteningTypeId: (item.fastening_type_id || '').trim() || undefined,
     fasteningTypeUa: (item.fastening_type_ua || '').trim() || undefined,
     fasteningTypeRu: (item.fastening_type_ru || '').trim() || undefined,
+    earringCalibration: item.ar_calibration,
     pairConfig: (item.pair_config || '').trim() || undefined,
     ringSizeMode: (item.ring_size_mode || '').trim() || undefined,
     ringSizingStandard:
