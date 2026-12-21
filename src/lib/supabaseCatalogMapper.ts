@@ -1,3 +1,4 @@
+import { bp001Length } from '../lib/braceletLength';
 import { CatalogProduct as SupabaseCatalogProduct } from '../hooks/useCatalog';
 import {
   AppLanguage,
@@ -379,7 +380,7 @@ export function mapSupabaseProductToApp(
     insertStoneUa: insertStoneUa || undefined,
     weightGrams,
     sizes: localizedVariants.map((v) => v.variant_size).filter(Boolean),
-    lengthCm: resolvedBaseLenCm,
+    lengthCm: (category === 'BRACELETS' && bp001Length(item.our_sku, primaryVariant?.base_length_cm ?? item.base_length_cm)?.baseCm) || resolvedBaseLenCm,
     widthMm,
     heightMm: category === 'BRACELETS' || category === 'CHAINS' ? 0 : heightMm,
     description: rawDesc || fallbackDesc,

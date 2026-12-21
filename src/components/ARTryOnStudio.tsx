@@ -1,3 +1,4 @@
+import { bp001Length } from '../lib/braceletLength';
 import { arUrls, earPlan, earVisual, placeEars } from '../lib/earringSides';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -3781,6 +3782,9 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
         slot === 'BRACELETS'
           ? (() => {
               const chosenSize = selectedSizeByProduct[product.id];
+              const variant = product.variants?.find(v => v.variant_size === chosenSize);
+              const bp = bp001Length(product.ourSku, variant?.base_length_cm ?? product.lengthCm);
+              if (bp) return bp.baseCm;
               const match = chosenSize?.match(/(\d+(?:[.,]\d+)?)/);
               if (match) {
                 const parsed = Number.parseFloat(match[1].replace(',', '.'));

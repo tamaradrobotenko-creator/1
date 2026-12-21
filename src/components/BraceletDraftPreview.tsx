@@ -1,3 +1,4 @@
+import { bp001Length } from '../lib/braceletLength';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { AppLanguage, CatalogProduct } from '../types/jewelry';
 import type { StudioSideCalibration } from '../lib/smartStudioPersistence';
@@ -6,10 +7,12 @@ import { releaseDraftBracelet } from '../utils/spriteProcessing';
 import { ARTryOnStudio } from './ARTryOnStudio';
 
 const noop = () => {};
-export function BraceletDraftPreview({ product, sprite, reference, calibration, lang, close, apply }: {
-  product: CatalogProduct; sprite: string; reference: string; calibration: StudioSideCalibration;
+export function BraceletDraftPreview({ product, extenderCm, sprite, reference, calibration, lang, close, apply }: {
+  extenderCm?: number; product: CatalogProduct; sprite: string; reference: string; calibration: StudioSideCalibration;
   lang: AppLanguage; close: () => void; apply?: () => void;
 }) {
+  const size = bp001Length(product.ourSku, product.lengthCm, extenderCm);
+  const extension = size?.extenderCm ?? extenderCm;
   const ua = lang === 'UA';
   const dialog = useRef<HTMLDialogElement>(null);
   const [compare, setCompare] = useState(false);
@@ -63,7 +66,9 @@ export function BraceletDraftPreview({ product, sprite, reference, calibration, 
               status==='error' ? (ua?'Не вдалося показати браслет. Перевірте PNG.':'Не удалось показать браслет. Проверьте PNG.') :
               status==='2D' ? (ua?'2D · без об’ємного огинання':'2D · без объёмного огибания') : '3D'}
             {product.widthMm>0 ? ' · '+product.widthMm+' мм' : (ua?' · Укажіть ширину':' · Укажите ширину')}
-            {product.lengthCm ? ' · '+product.lengthCm+' см' : (ua?' · Укажіть довжину':' · Укажите длину')}
+            {(size?.baseCm || product.lengthCm) ? ' · '+(size?.baseCm || product.lengthCm)+' см' : (ua?' · Укажіть довжину':' · Укажите длину')}
+            {extension != null && extension > 0 && (ua ? ' + подовжувач ' : ' + удлинитель ') + extension + ' см'}
+            {size && size.extenderCm > 0 && ' · до ' + size.maxCm + ' см'}
           </p>
           {report && status === '3D' && (
             <p className="text-white/80">

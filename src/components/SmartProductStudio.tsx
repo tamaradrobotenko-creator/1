@@ -1,3 +1,4 @@
+import { bp001Length } from '../lib/braceletLength';
 import { prepareBraceletPhoto } from '../lib/braceletPhoto';
 import { calibration } from '../lib/earringSides';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -425,9 +426,12 @@ export const SmartProductStudio: React.FC<SmartProductStudioProps> = ({
     () => (sourceProduct?.lengthAdjustMode as LengthAdjustMode) || 'extension'
   );
   const [baseLengthCm, setBaseLengthCm] = useState<string>(() =>
-    sourceProduct?.lengthCm ? String(sourceProduct.lengthCm) : ''
+    sourceProduct?.lengthCm ? String(sourceProduct.lengthCm) : String(bp001Length(initialProduct?.ourSku)?.baseCm ?? '')
   );
-  const [extenderCm, setExtenderCm] = useState<string>('');
+  const [extenderCm, setExtenderCm] = useState<string>(() => {
+    const size = bp001Length(initialProduct?.ourSku, initialProduct?.lengthCm, initialProduct?.variants?.[0]?.extender_cm);
+    return size ? String(size.extenderCm) : '';
+  });
   const [minLengthCm, setMinLengthCm] = useState<string>(() =>
     sourceProduct?.minLengthCm ? String(sourceProduct.minLengthCm) : ''
   );
@@ -5138,7 +5142,7 @@ export const SmartProductStudio: React.FC<SmartProductStudioProps> = ({
 
       {wristPreview && category === 'bracelet' && (wristPreview === 'candidate' ? candidate : arPrimaryUrl) && (
         <React.Suspense fallback={<p role="status">AR…</p>}>
-          <BraceletDraftPreview product={previewProduct} calibration={mainCal} lang={lang}
+          <BraceletDraftPreview product={previewProduct} extenderCm={lengthAdjustMode === 'extension' ? (extenderCm.trim() ? Number(extenderCm) : undefined) : 0} calibration={mainCal} lang={lang}
             sprite={wristPreview === 'candidate' ? candidate!.png : arPrimaryUrl}
             reference={wristPreview === 'candidate' ? photoSource : (arPrimarySource || storefrontSourceUrl)}
             close={()=>setWristPreview(null)} apply={wristPreview === 'candidate' ? applyBracelet : undefined} />
