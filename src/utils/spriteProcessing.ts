@@ -1,4 +1,20 @@
 import { generateStructuredSku } from './sku';
+import {
+  analyzeBraceletOpticalQuality,
+  applyOpticalMicroAcutanceInPlace,
+  bleedTransparentRgbEdgesInPlace,
+  BraceletFidelityReport,
+  BraceletOpticalQualityReport,
+  BraceletProductAsset,
+  BraceletSourceKind,
+  decontaminateOpenworkWhiteFringeInPlace,
+  inspectBraceletSourceSuitability,
+  isColoredGemstoneRgb,
+  unwrapClosedLoopBraceletRgba,
+  unwrapPreArchedBraceletRgba,
+  validateBraceletFidelity,
+} from './braceletFidelity';
+import { resolveBraceletProductRenderProfile } from './braceletCalibration';
 
 export type EarringCropMode = 'full' | 'left' | 'right';
 export type BraceletShape = 'arc_curved' | 'straight' | 'closed_circle';
@@ -1239,215 +1255,19 @@ function unwrapClosedCircleBraceletToStrip(
   const w = srcCanvas.width;
   const h = srcCanvas.height;
   const ctx = srcCanvas.getContext('2d');
-  if (!ctx || w < 24 || h < 24) return null;
+  if (!ctx || w < 32 || h < 32) return null;
 
   const srcImg = ctx.getImageData(0, 0, w, h);
-  const data = srcImg.data;
-
-  // 1. Compute centroid (cx, cy) of opaque ring pixels
-  let cx = 0;
-  let cy = 0;
-  let totalOpaque = 0;
-  const step = Math.max(1, Math.floor(Math.max(w, h) / 180));
-  for (let y = 0; y < h; y += step) {
-    for (let x = 0; x < w; x += step) {
-      if (data[(y * w + x) * 4 + 3] > 28) {
-        cx += x;
-        cy += y;
-        totalOpaque++;
-      }
-    }
-  }
-  if (totalOpaque < 24) return null;
-  cx /= totalOpaque;
-  cy /= totalOpaque;
-
-  // 2. Measure radial profile across 36 angular bins (10 deg each)
-  const BINS = 36;
-  const binR = new Float64Array(BINS);
-  const binRMin = new Float64Array(BINS).fill(1e9);
-  const binRMax = new Float64Array(BINS).fill(0);
-  const binCount = new Float64Array(BINS);
-
-  for (let y = 0; y < h; y += step) {
-    for (let x = 0; x < w; x += step) {
-      if (data[(y * w + x) * 4 + 3] > 28) {
-        const dx = x - cx;
-        const dy = y - cy;
-        const r = Math.hypot(dx, dy);
-        const deg = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
-        const b = Math.floor(deg / (360 / BINS)) % BINS;
-        binR[b] += r;
-        binCount[b]++;
-        if (r < binRMin[b]) binRMin[b] = r;
-        if (r > binRMax[b]) binRMax[b] = r;
-      }
-    }
-  }
-
-  // Smooth per-bin mean radius (handles elliptical bracelets cleanly)
-  const smoothR = new Float64Array(BINS);
-  const thickList: number[] = [];
-  let globalRSum = 0;
-  let globalRCount = 0;
-
-  for (let b = 0; b < BINS; b++) {
-    if (binCount[b] > 0) {
-      const mean = binR[b] / binCount[b];
-      globalRSum += mean;
-      globalRCount++;
-      const t = binRMax[b] - binRMin[b];
-      if (t > 2) thickList.push(t);
-    }
-  }
-  if (globalRCount < 12) return null;
-  const fallbackR = globalRSum / globalRCount;
-
-  for (let b = 0; b < BINS; b++) {
-    let acc = 0;
-    let wt = 0;
-    for (let d = -2; d <= 2; d++) {
-      const idx = (b + d + BINS) % BINS;
-      if (binCount[idx] > 0) {
-        const weight = d === 0 ? 3 : Math.abs(d) === 1 ? 2 : 1;
-        acc += (binR[idx] / binCount[idx]) * weight;
-        wt += weight;
-      }
-    }
-    smoothR[b] = wt > 0 ? acc / wt : fallbackR;
-  }
-
-  thickList.sort((a, b) => a - b);
-  const p80Thick =
-    thickList.length > 0
-      ? thickList[Math.floor(thickList.length * 0.8)]
-      : Math.max(18, fallbackR * 0.24);
-  const sampleSpan = Math.max(
-    20,
-    Math.min(fallbackR * 0.85, p80Thick * 1.38)
-  );
-
-  // 3. Pick the richest continuous ~110° front decorative arc (11 bins) avoiding thin clasps.
-  //    Using ~108° (true visible front span across a cylindrical wrist) preserves full chunky
-  //    stone & gold link thickness instead of stretching into a thin wire.
-  const ARC_BINS = 11; // 110 degrees
-  let bestCenterBin = 9; // default bottom (90 deg)
-  let bestScore = -1;
-  for (let c = 0; c < BINS; c++) {
-    let sum = 0;
-    let thickSum = 0;
-    let minBin = 1e9;
-    const half = Math.floor(ARC_BINS / 2);
-    for (let d = -half; d <= half; d++) {
-      const idx = (c + d + BINS) % BINS;
-      const val = binCount[idx];
-      sum += val;
-      if (binCount[idx] > 0) {
-        thickSum += Math.max(0, binRMax[idx] - binRMin[idx]);
-      }
-      if (val < minBin) minBin = val;
-    }
-    // Strongly favor arcs with continuous solid stones (no clasp gap) and widest decorative links
-    const score = sum + minBin * ARC_BINS * 0.7 + thickSum * 2.2;
-    if (score > bestScore) {
-      bestScore = score;
-      bestCenterBin = c;
-    }
-  }
-
-  const centerRad = ((bestCenterBin + 0.5) / BINS) * Math.PI * 2;
-  const arcSpanRad = (108 * Math.PI) / 180;
-
-  // Output strip size: arc length × radial band thickness
-  const stripW = Math.max(
-    140,
-    Math.min(680, Math.round(fallbackR * arcSpanRad))
-  );
-  const stripH = Math.max(28, Math.min(260, Math.round(sampleSpan)));
+  const unwrapped = unwrapClosedLoopBraceletRgba(srcImg.data, w, h, 156);
+  if (!unwrapped) return null;
 
   const strip = document.createElement('canvas');
-  strip.width = stripW;
-  strip.height = stripH;
+  strip.width = unwrapped.width;
+  strip.height = unwrapped.height;
   const sctx = strip.getContext('2d');
   if (!sctx) return null;
-
-  const outImg = sctx.createImageData(stripW, stripH);
-  const outData = outImg.data;
-
-  // Helper to smoothly interpolate radius at any angle rad
-  const radiusAtAngle = (rad: number) => {
-    const norm = ((rad / (Math.PI * 2)) % 1 + 1) % 1;
-    const fBin = norm * BINS;
-    const b0 = Math.floor(fBin) % BINS;
-    const b1 = (b0 + 1) % BINS;
-    const frac = fBin - Math.floor(fBin);
-    return smoothR[b0] * (1 - frac) + smoothR[b1] * frac;
-  };
-
-  let writtenOpaque = 0;
-  for (let sx = 0; sx < stripW; sx++) {
-    const u = sx / Math.max(1, stripW - 1) - 0.5; // -0.5..+0.5
-    const phi = centerRad + u * arcSpanRad;
-    const cosP = Math.cos(phi);
-    const sinP = Math.sin(phi);
-    const rCenter = radiusAtAngle(phi);
-
-    for (let sy = 0; sy < stripH; sy++) {
-      const v = sy / Math.max(1, stripH - 1) - 0.5; // -0.5..+0.5
-      const r = rCenter + v * sampleSpan;
-      const fx = cx + r * cosP;
-      const fy = cy + r * sinP;
-
-      const x0 = Math.floor(fx);
-      const y0 = Math.floor(fy);
-      if (x0 < 0 || y0 < 0 || x0 >= w - 1 || y0 >= h - 1) continue;
-
-      const tx = fx - x0;
-      const ty = fy - y0;
-      const i00 = (y0 * w + x0) * 4;
-      const i10 = i00 + 4;
-      const i01 = i00 + w * 4;
-      const i11 = i01 + 4;
-
-      const w00 = (1 - tx) * (1 - ty);
-      const w10 = tx * (1 - ty);
-      const w01 = (1 - tx) * ty;
-      const w11 = tx * ty;
-
-      const a =
-        data[i00 + 3] * w00 +
-        data[i10 + 3] * w10 +
-        data[i01 + 3] * w01 +
-        data[i11 + 3] * w11;
-      if (a < 2) continue;
-
-      // Premultiplied-safe color interpolation avoids dark fringes at stone edges
-      const rPrem =
-        data[i00] * data[i00 + 3] * w00 +
-        data[i10] * data[i10 + 3] * w10 +
-        data[i01] * data[i01 + 3] * w01 +
-        data[i11] * data[i11 + 3] * w11;
-      const gPrem =
-        data[i00 + 1] * data[i00 + 3] * w00 +
-        data[i10 + 1] * data[i10 + 3] * w10 +
-        data[i01 + 1] * data[i01 + 3] * w01 +
-        data[i11 + 1] * data[i11 + 3] * w11;
-      const bPrem =
-        data[i00 + 2] * data[i00 + 3] * w00 +
-        data[i10 + 2] * data[i10 + 3] * w10 +
-        data[i01 + 2] * data[i01 + 3] * w01 +
-        data[i11 + 2] * data[i11 + 3] * w11;
-
-      const oi = (sy * stripW + sx) * 4;
-      outData[oi] = Math.min(255, Math.round(rPrem / a));
-      outData[oi + 1] = Math.min(255, Math.round(gPrem / a));
-      outData[oi + 2] = Math.min(255, Math.round(bPrem / a));
-      outData[oi + 3] = Math.min(255, Math.round(a));
-      if (a > 28) writtenOpaque++;
-    }
-  }
-
-  if (writtenOpaque < 32) return null;
+  const outImg = sctx.createImageData(unwrapped.width, unwrapped.height);
+  outImg.data.set(unwrapped.data);
   sctx.putImageData(outImg, 0, 0);
   return strip;
 }
@@ -1500,8 +1320,11 @@ export async function transformBraceletSpriteToWristArc(
   const srcH = leveledCanvas.height;
   if (srcW < 8 || srcH < 8) return trimmedPng;
 
+  // `arc_curved` sprites already contain a shallow arc, but still need a small
+  // cylindrical projection so their outer links turn away from the viewer instead
+  // of reading as a flat sticker. Keep it gentler than a straight-band warp.
   const arcFactor =
-    shape === 'straight' ? 0.14 : shape === 'closed_circle' ? 0.135 : 0.045;
+    shape === 'straight' ? 0.14 : shape === 'closed_circle' ? 0.135 : 0.075;
   const arcDepth = Math.max(6, Math.round(srcW * arcFactor));
   const outW = srcW;
   const outH = srcH + arcDepth * 2;
@@ -1820,12 +1643,10 @@ export async function autoNormalizeBraceletSprite(
 
   // If it's a flat straight strip (little intrinsic curvature), apply gentle 3D wrist-arc warp
   const isStraight = Math.abs(archRatio) < 0.022;
-  const finalBlob = isStraight
-    ? await transformBraceletSpriteToWristArc(leveledBlob, {
-        shape: 'straight',
-        baseAngleDeg: 0,
-      })
-    : await trimTransparentPng(leveledBlob);
+  const finalBlob = await transformBraceletSpriteToWristArc(leveledBlob, {
+    shape: isStraight ? 'straight' : 'arc_curved',
+    baseAngleDeg: 0,
+  });
 
   const outBmp = await createImageBitmap(finalBlob);
   const width = outBmp.width;
@@ -1841,14 +1662,165 @@ export async function autoNormalizeBraceletSprite(
   };
 }
 
+/**
+ * Non-destructive bracelet upload preparation (Product Fidelity Fix 2.0):
+ * Produces a clean, transparent, distortion-free product asset from the original photo cutout.
+ * Allowed operations ONLY:
+ *  - Transparent edge trimming & alpha fringe cleanup
+ *  - Optional small rigid rotation correction (for diagonally worn straight bands only)
+ *  - Optional uniform resizing preserving exact 1:1 gemstone & link proportions
+ * NEVER bakes cylindrical wrist curvature, NEVER applies non-uniform horizontal stretching.
+ */
+export async function prepareCleanBraceletUploadSprite(
+  inputBlob: Blob,
+  options?: { maxDim?: number; savedBaseAngleDeg?: number }
+): Promise<{
+  blob: Blob;
+  width: number;
+  height: number;
+  detectedShape: BraceletShape;
+  appliedAngleDeg: number;
+}> {
+  const maxDim = Math.max(256, Math.min(2048, options?.maxDim ?? 1280));
+  const savedBaseAngleDeg = options?.savedBaseAngleDeg ?? 0;
+
+  const trimmed = await trimTransparentPng(inputBlob, true);
+  const bmp = await createImageBitmap(trimmed);
+  let baseCanvas: HTMLCanvasElement;
+  try {
+    baseCanvas = document.createElement('canvas');
+    baseCanvas.width = bmp.width;
+    baseCanvas.height = bmp.height;
+    baseCanvas.getContext('2d')?.drawImage(bmp, 0, 0);
+  } finally {
+    bmp.close();
+  }
+
+  const analysis = analyzeCanvasBraceletGeometry(baseCanvas);
+  let workCanvas: HTMLCanvasElement = baseCanvas;
+  let detectedShape: BraceletShape = 'straight';
+  let appliedAngleDeg = 0;
+
+  if (analysis.isClosedLoop) {
+    detectedShape = 'closed_circle';
+    if (Math.abs(savedBaseAngleDeg) >= 2) {
+      workCanvas = await rotateAndTrimToCanvas(trimmed, -savedBaseAngleDeg);
+      appliedAngleDeg = Math.round(savedBaseAngleDeg);
+    }
+  } else {
+    const effectiveAngleDeg =
+      Math.abs(savedBaseAngleDeg) >= 2
+        ? savedBaseAngleDeg
+        : analysis.elongation >= 1.55 && Math.abs(analysis.pcaDeg) >= 2.5
+          ? analysis.pcaDeg
+          : 0;
+
+    if (Math.abs(effectiveAngleDeg) >= 1) {
+      workCanvas = await rotateAndTrimToCanvas(trimmed, -effectiveAngleDeg);
+      appliedAngleDeg = Math.round(effectiveAngleDeg);
+    }
+
+    const archRatio = measureHorizontalArchRatio(workCanvas);
+    if (Math.abs(savedBaseAngleDeg) < 2 && archRatio < -0.055) {
+      const flippedBlob = await new Promise<Blob>((resolve) =>
+        workCanvas.toBlob((b) => resolve(b || trimmed), 'image/png')
+      );
+      workCanvas = await rotateAndTrimToCanvas(flippedBlob, 180);
+      appliedAngleDeg = (appliedAngleDeg + 180) % 360;
+    }
+
+    const finalArch = measureHorizontalArchRatio(workCanvas);
+    detectedShape = Math.abs(finalArch) < 0.025 ? 'straight' : 'arc_curved';
+  }
+
+  // Optional uniform downscale preserving exact 1:1 aspect ratio
+  let outW = workCanvas.width;
+  let outH = workCanvas.height;
+  let finalCanvas = workCanvas;
+  if (Math.max(outW, outH) > maxDim) {
+    const scale = maxDim / Math.max(outW, outH);
+    outW = Math.max(1, Math.round(outW * scale));
+    outH = Math.max(1, Math.round(outH * scale));
+    const resized = document.createElement('canvas');
+    resized.width = outW;
+    resized.height = outH;
+    const rctx = resized.getContext('2d');
+    if (rctx) {
+      rctx.imageSmoothingEnabled = true;
+      rctx.imageSmoothingQuality = 'high';
+      rctx.drawImage(workCanvas, 0, 0, outW, outH);
+      finalCanvas = resized;
+    }
+  }
+
+  const outBlob = await new Promise<Blob>((resolve) =>
+    finalCanvas.toBlob((b) => resolve(b || trimmed), 'image/png')
+  );
+
+  return {
+    blob: outBlob,
+    width: finalCanvas.width,
+    height: finalCanvas.height,
+    detectedShape,
+    appliedAngleDeg,
+  };
+}
+
+const spriteBlobFetchCache = new Map<string, Promise<Blob | null>>();
+
+/**
+ * Shared in-memory Blob cache for AR sprite URLs (CORS fetch + `/api/sprite-proxy` fallback).
+ * Prevents redundant network downloads when changing chain lengths, ring relief maps, or preloading.
+ */
+export function fetchSpriteBlobCached(url: string): Promise<Blob | null> {
+  const trimmed = (url || '').trim();
+  if (!trimmed) return Promise.resolve(null);
+
+  const existing = spriteBlobFetchCache.get(trimmed);
+  if (existing) return existing;
+
+  const job = (async (): Promise<Blob | null> => {
+    try {
+      const resp = await fetch(trimmed, { mode: 'cors' });
+      if (resp.ok) {
+        return await resp.blob();
+      }
+    } catch {
+      // Fall through to local proxy on CORS failure
+    }
+    if (/^https?:\/\//i.test(trimmed)) {
+      try {
+        const proxyResp = await fetch(
+          `/api/sprite-proxy?url=${encodeURIComponent(trimmed)}`
+        );
+        if (proxyResp.ok) {
+          return await proxyResp.blob();
+        }
+      } catch {
+        // Proxy unavailable in pure static mode
+      }
+    }
+    return null;
+  })().then((blob) => {
+    if (!blob) {
+      spriteBlobFetchCache.delete(trimmed);
+    }
+    return blob;
+  });
+
+  spriteBlobFetchCache.set(trimmed, job);
+  return job;
+}
+
 const braceletNormCache = new Map<
   string,
   Promise<NormalizedBraceletSprite | null>
 >();
 
 /**
- * Fetches and auto-normalizes a bracelet sprite URL once per (url, baseAngleDeg)
- * so every existing and future bracelet renders horizontally leveled & wrist-curved.
+ * Fetches and prepares a 2D-fallback bracelet sprite URL once per (url, baseAngleDeg).
+ * Applies AT MOST ONE controlled geometric operation and NEVER double-warps an already-curved
+ * or straight bracelet asset, preserving exact original gemstone & link proportions.
  */
 export function normalizeBraceletSpriteFromUrl(
   url: string,
@@ -1860,24 +1832,653 @@ export function normalizeBraceletSpriteFromUrl(
 
   const job = (async (): Promise<NormalizedBraceletSprite | null> => {
     try {
-      const resp = await fetch(url, { mode: 'cors' });
-      if (!resp.ok) return null;
-      const rawBlob = await resp.blob();
-      const result = await autoNormalizeBraceletSprite(
-        rawBlob,
-        savedBaseAngleDeg
-      );
-      const blobUrl = URL.createObjectURL(result.blob);
+      const rawBlob = await fetchSpriteBlobCached(url);
+      if (!rawBlob) return null;
+
+      // Prepare cleanly without destructive horseshoe baking or horizontal stretching
+      const clean = await prepareCleanBraceletUploadSprite(rawBlob, {
+        savedBaseAngleDeg,
+        maxDim: 1024,
+      });
+
+      // For closed circular loops ONLY, perform one controlled 156° elliptical arc unwrap
+      // so the 2D fallback displays the gemstone front band instead of a full circle.
+      if (clean.detectedShape === 'closed_circle') {
+        const bmp = await createImageBitmap(clean.blob);
+        let loopCanvas: HTMLCanvasElement;
+        try {
+          loopCanvas = document.createElement('canvas');
+          loopCanvas.width = bmp.width;
+          loopCanvas.height = bmp.height;
+          loopCanvas.getContext('2d')?.drawImage(bmp, 0, 0);
+        } finally {
+          bmp.close();
+        }
+        const unwrapped = unwrapClosedCircleBraceletToStrip(loopCanvas);
+        if (unwrapped) {
+          const unwrappedBlob = await new Promise<Blob>((resolve) =>
+            unwrapped.toBlob((b) => resolve(b || clean.blob), 'image/png')
+          );
+          const blobUrl = URL.createObjectURL(unwrappedBlob);
+          return {
+            blob: unwrappedBlob,
+            blobUrl,
+            width: unwrapped.width,
+            height: unwrapped.height,
+            detectedShape: 'closed_circle',
+            appliedAngleDeg: clean.appliedAngleDeg,
+          };
+        }
+      }
+
+      const blobUrl = URL.createObjectURL(clean.blob);
       return {
-        ...result,
+        ...clean,
         blobUrl,
       };
     } catch {
       return null;
     }
-  })();
+  })().then((res) => {
+    if (!res) {
+      braceletNormCache.delete(key);
+    }
+    return res;
+  });
 
   braceletNormCache.set(key, job);
+  return job;
+}
+
+export interface Bracelet3DAssets {
+  /** Horizontally leveled & distortion-free unwrapped PBR relief maps (albedo, height, normal, roughness, metalness) */
+  maps: RingReliefMaps;
+  /** Matched rear-wrist continuation band sampled strictly from the outer side links of the same bracelet */
+  rearBandCanvas: HTMLCanvasElement;
+  /** Detected source silhouette shape */
+  detectedShape: BraceletShape;
+  /** True perpendicular band aspect ratio (bandHeight / arcLength) after distortion-free unwrapping */
+  bandAspect: number;
+  /** Effective vertical band thickness ratio (median opaque height / total band height, 0.35..1.0) */
+  coreBandThicknessRatio: number;
+  /** Applied horizontal leveling rotation in degrees */
+  appliedAngleDeg: number;
+  /** Authoritative product identity metadata separated from AR geometry transforms */
+  productAsset: BraceletProductAsset;
+  /** Pre-render product fidelity validation report comparing prepared texture against source sprite */
+  fidelity: BraceletFidelityReport;
+  /** Objective optical-quality diagnostic report measuring sharpness, local contrast, and softness origins */
+  opticalDiagnostics?: BraceletOpticalQualityReport;
+}
+
+/**
+ * Smoothly removes ONLY the macroscopic vertical arch bend (drooping left/right ends)
+ * from a pre-curved bracelet sprite so Three.js can project it accurately around a 3D
+ * elliptical wrist cylinder without hanging/drooping outer sections.
+ *
+ * Uses a low-order symmetric quadratic curve fit (`y(u) = c0 + c2 * u^2`) with bilinear
+ * sampling so individual gemstones, charms, metal links, and proportions remain 100% intact.
+ */
+function unarchBraceletBandCanvas(
+  srcCanvas: HTMLCanvasElement
+): { canvas: HTMLCanvasElement; appliedArchPx: number; coreThicknessRatio: number } {
+  const w = srcCanvas.width;
+  const h = srcCanvas.height;
+  const ctx = srcCanvas.getContext('2d');
+  if (!ctx || w < 24 || h < 12) {
+    return { canvas: srcCanvas, appliedArchPx: 0, coreThicknessRatio: 0.72 };
+  }
+
+  const srcImg = ctx.getImageData(0, 0, w, h);
+  const data = srcImg.data;
+
+  // Measure column-band vertical midpoints & thicknesses across 16 evenly spaced horizontal slices
+  const BINS = 16;
+  const binU: number[] = [];
+  const binMidY: number[] = [];
+  const binThick: number[] = [];
+
+  for (let b = 0; b < BINS; b++) {
+    const x0 = Math.floor((b / BINS) * w);
+    const x1 = Math.max(x0 + 1, Math.floor(((b + 1) / BINS) * w));
+    const ys: number[] = [];
+    for (let x = x0; x < x1; x += Math.max(1, Math.floor((x1 - x0) / 8))) {
+      for (let y = 0; y < h; y++) {
+        if (data[(y * w + x) * 4 + 3] > 42) {
+          ys.push(y);
+        }
+      }
+    }
+    if (ys.length < 8) continue;
+    ys.sort((a, bVal) => a - bVal);
+    const p15 = ys[Math.floor(ys.length * 0.15)];
+    const p50 = ys[Math.floor(ys.length * 0.5)];
+    const p85 = ys[Math.floor(ys.length * 0.85)];
+    const u = ((b + 0.5) / BINS - 0.5) * 2; // -1..+1
+    binU.push(u);
+    binMidY.push(p50);
+    binThick.push(Math.max(4, p85 - p15));
+  }
+
+  binThick.sort((a, b) => a - b);
+  const medianThick =
+    binThick.length > 0 ? binThick[Math.floor(binThick.length * 0.5)] : h * 0.65;
+  const coreThicknessRatio = Math.max(0.32, Math.min(1, medianThick / Math.max(1, h)));
+
+  if (binU.length < 6) {
+    return { canvas: srcCanvas, appliedArchPx: 0, coreThicknessRatio };
+  }
+
+  // Ordinary least squares fit for y(u) = c0 + c2 * u^2 (even parabola = pure wrist arch)
+  let sum1 = 0;
+  let sumX = 0;
+  let sumXX = 0;
+  let sumY = 0;
+  let sumXY = 0;
+  for (let i = 0; i < binU.length; i++) {
+    const x = binU[i] * binU[i]; // u^2 in [0..1]
+    const y = binMidY[i];
+    sum1 += 1;
+    sumX += x;
+    sumXX += x * x;
+    sumY += y;
+    sumXY += x * y;
+  }
+  const denom = sum1 * sumXX - sumX * sumX;
+  if (Math.abs(denom) < 1e-5) {
+    return { canvas: srcCanvas, appliedArchPx: 0, coreThicknessRatio };
+  }
+  const rawC2 = (sum1 * sumXY - sumX * sumY) / denom;
+
+  // Skip negligible curvature (< 1.6% of width) so straight bracelets stay pixel-identical
+  const maxSafeArch = Math.min(h * 0.58, w * 0.19);
+  if (Math.abs(rawC2) < w * 0.016) {
+    return { canvas: srcCanvas, appliedArchPx: 0, coreThicknessRatio };
+  }
+
+  // Gently dampen extreme curves (90% removal) to avoid any clipping on tall central charms
+  const c2 = Math.max(-maxSafeArch, Math.min(maxSafeArch, rawC2 * 0.92));
+
+  // Compute exact vertical bounds after shifting each column by -c2 * u^2
+  const shiftAt = (x: number) => {
+    const u = (x / Math.max(1, w - 1) - 0.5) * 2;
+    return c2 * u * u;
+  };
+  const minShift = Math.min(0, c2);
+  const maxShift = Math.max(0, c2);
+  const padY = 4;
+  const outH = Math.max(16, Math.ceil(h + (maxShift - minShift) + padY * 2));
+  const baseOffsetY = padY - minShift;
+
+  const out = document.createElement('canvas');
+  out.width = w;
+  out.height = outH;
+  const octx = out.getContext('2d');
+  if (!octx) {
+    return { canvas: srcCanvas, appliedArchPx: 0, coreThicknessRatio };
+  }
+  const outImg = octx.createImageData(w, outH);
+  const od = outImg.data;
+
+  // Per-column subpixel linear vertical resampling (preserves crisp gemstones & premultiplied colors)
+  let top = outH;
+  let bottom = 0;
+  for (let x = 0; x < w; x++) {
+    const colShift = shiftAt(x);
+    for (let dy = 0; dy < outH; dy++) {
+      const sy = dy - baseOffsetY + colShift;
+      const y0 = Math.floor(sy);
+      if (y0 < 0 || y0 >= h - 1) continue;
+      const ty = sy - y0;
+      const i0 = (y0 * w + x) * 4;
+      const i1 = ((y0 + 1) * w + x) * 4;
+      const a0 = data[i0 + 3];
+      const a1 = data[i1 + 3];
+      const a = a0 * (1 - ty) + a1 * ty;
+      if (a < 2) continue;
+
+      const rPrem = data[i0] * a0 * (1 - ty) + data[i1] * a1 * ty;
+      const gPrem = data[i0 + 1] * a0 * (1 - ty) + data[i1 + 1] * a1 * ty;
+      const bPrem = data[i0 + 2] * a0 * (1 - ty) + data[i1 + 2] * a1 * ty;
+
+      const oi = (dy * w + x) * 4;
+      od[oi] = Math.min(255, Math.round(rPrem / a));
+      od[oi + 1] = Math.min(255, Math.round(gPrem / a));
+      od[oi + 2] = Math.min(255, Math.round(bPrem / a));
+      od[oi + 3] = Math.min(255, Math.round(a));
+      if (a > 12) {
+        if (dy < top) top = dy;
+        if (dy > bottom) bottom = dy;
+      }
+    }
+  }
+  octx.putImageData(outImg, 0, 0);
+
+  if (bottom <= top) {
+    return { canvas: srcCanvas, appliedArchPx: 0, coreThicknessRatio };
+  }
+
+  const cropTop = Math.max(0, top - 2);
+  const cropBottom = Math.min(outH - 1, bottom + 2);
+  const croppedH = cropBottom - cropTop + 1;
+  const trimmed = document.createElement('canvas');
+  trimmed.width = w;
+  trimmed.height = croppedH;
+  const tctx = trimmed.getContext('2d');
+  if (!tctx) {
+    return { canvas: srcCanvas, appliedArchPx: 0, coreThicknessRatio };
+  }
+  tctx.drawImage(out, 0, cropTop, w, croppedH, 0, 0, w, croppedH);
+
+  const newCoreRatio = Math.max(0.4, Math.min(1, medianThick / Math.max(1, croppedH)));
+  return { canvas: trimmed, appliedArchPx: c2, coreThicknessRatio: newCoreRatio };
+}
+
+/**
+ * Builds a matched rear-wrist band texture strictly from the outer left & right link
+ * ends of the same bracelet sprite (no synthetic colors or altered design) so the rear
+ * wrist-wrap section seamlessly continues the exact links & metal finish behind the wrist.
+ */
+function buildRearBraceletBandCanvas(
+  albedoCanvas: HTMLCanvasElement
+): HTMLCanvasElement {
+  const w = albedoCanvas.width;
+  const h = albedoCanvas.height;
+  const rear = document.createElement('canvas');
+  rear.width = Math.max(64, Math.round(w * 0.64));
+  rear.height = h;
+  const rctx = rear.getContext('2d');
+  if (!rctx || w < 16 || h < 8) return rear;
+
+  rctx.imageSmoothingEnabled = true;
+  rctx.imageSmoothingQuality = 'high';
+
+  // Sample clean inward-inset outer link segments (avoiding outermost 3% tip taper)
+  // and mirror each half away from the ±horizon seam so links flow continuously behind the wrist.
+  const inset = Math.round(w * 0.03);
+  const endSpan = Math.max(12, Math.round(w * 0.28));
+  const rightSrcX = Math.max(0, w - inset - endSpan);
+  const leftSrcX = Math.min(Math.max(0, w - endSpan), inset);
+  const halfW = Math.ceil(rear.width * 0.5);
+
+  rctx.save();
+  // First half (u = 0..0.5, continuing past +horizon): mirror right outer links so u=0 matches front u=1
+  rctx.translate(halfW, 0);
+  rctx.scale(-1, 1);
+  rctx.drawImage(albedoCanvas, rightSrcX, 0, endSpan, h, 0, 0, halfW, h);
+  rctx.restore();
+
+  rctx.save();
+  // Second half (u = 0.5..1.0, approaching -horizon): mirror left outer links so u=1 matches front u=0
+  rctx.translate(rear.width, 0);
+  rctx.scale(-1, 1);
+  rctx.drawImage(
+    albedoCanvas,
+    leftSrcX,
+    0,
+    endSpan,
+    h,
+    0,
+    0,
+    rear.width - halfW,
+    h
+  );
+  rctx.restore();
+
+  // Bleed RGB outward into alpha=0 pixels so WebGL bilinear/mipmap sampling stays halo-free on rear shell
+  const rImg = rctx.getImageData(0, 0, rear.width, rear.height);
+  bleedTransparentRgbEdgesInPlace(rImg.data, rear.width, rear.height, 2);
+  rctx.putImageData(rImg, 0, 0);
+
+  return rear;
+}
+
+const bracelet3DAssetsCache = new Map<string, Promise<Bracelet3DAssets | null>>();
+
+/**
+ * Prepares a cached, horizontally leveled, de-arched 3D bracelet texture & PBR relief map set
+ * (albedo, height/bump, normal, roughness, metalness + matched rear-link band) for Three.js
+ * elliptical wrist wrapping & depth-based hand occlusion.
+ */
+export function prepareBracelet3DAssetsFromUrl(
+  url: string,
+  savedBaseAngleDeg = 0,
+  maxDim = 2048,
+  options?: { productId?: string; productSku?: string }
+): Promise<Bracelet3DAssets | null> {
+  const cleanUrl = (url || '').trim();
+  if (!cleanUrl) return Promise.resolve(null);
+  const renderProfile = resolveBraceletProductRenderProfile({
+    productId: options?.productId,
+    productSku: options?.productSku,
+    spriteUrl: cleanUrl,
+  });
+  const key = `${cleanUrl}|${Math.round(savedBaseAngleDeg)}|${maxDim}${
+    renderProfile.useCylindricalUnproject ? `|cyl${renderProfile.cylindricalUnwrapHalfDeg ?? 76}` : ''
+  }${renderProfile.opticalDetailMode ? '|opt1' : ''}`;
+  const cached = bracelet3DAssetsCache.get(key);
+  if (cached) return cached;
+
+  const job = (async (): Promise<Bracelet3DAssets | null> => {
+    try {
+      const rawBlob = await fetchSpriteBlobCached(cleanUrl);
+      if (!rawBlob) return null;
+
+      // 1. Inspect raw source suitability BEFORE cropping/unwrapping so unisolated opaque
+      //    lifestyle photos are flagged cleanly instead of pasting skin/background onto a wrist.
+      const rawBmp = await createImageBitmap(rawBlob);
+      let rawW = rawBmp.width;
+      let rawH = rawBmp.height;
+      let rawCanvas: HTMLCanvasElement;
+      try {
+        rawCanvas = document.createElement('canvas');
+        rawCanvas.width = rawW;
+        rawCanvas.height = rawH;
+        rawCanvas.getContext('2d')?.drawImage(rawBmp, 0, 0);
+      } finally {
+        rawBmp.close();
+      }
+      const rawCtx = rawCanvas.getContext('2d');
+      const rawImgData = rawCtx?.getImageData(0, 0, rawW, rawH);
+      const suitability = rawImgData
+        ? inspectBraceletSourceSuitability(rawImgData.data, rawW, rawH)
+        : {
+            isIsolatedTransparent: true,
+            requiresDedicatedAsset: false,
+            transparentRatio: 0.5,
+            opaqueCornerCount: 0,
+            reason: null,
+          };
+
+      // 2. For already-isolated transparent bracelet PNGs, crop directly in-memory without
+      //    re-encoding PNG or overwriting bright white CZ rim pixels with white-halo defringing.
+      let baseCanvas: HTMLCanvasElement;
+      let trimmed: Blob = rawBlob;
+      if (suitability.requiresDedicatedAsset || !rawImgData) {
+        baseCanvas = rawCanvas;
+      } else {
+        const d = rawImgData.data;
+        let minX = rawW;
+        let maxX = 0;
+        let minY = rawH;
+        let maxY = 0;
+        for (let y = 0; y < rawH; y++) {
+          const row = y * rawW;
+          for (let x = 0; x < rawW; x++) {
+            if (d[(row + x) * 4 + 3] > 10) {
+              if (x < minX) minX = x;
+              if (x > maxX) maxX = x;
+              if (y < minY) minY = y;
+              if (y > maxY) maxY = y;
+            }
+          }
+        }
+        if (maxX >= minX && maxY >= minY) {
+          const pad = 2;
+          const cL = Math.max(0, minX - pad);
+          const cT = Math.max(0, minY - pad);
+          const cR = Math.min(rawW - 1, maxX + pad);
+          const cB = Math.min(rawH - 1, maxY + pad);
+          const cW = cR - cL + 1;
+          const cH = cB - cT + 1;
+          if (cW === rawW && cH === rawH) {
+            baseCanvas = rawCanvas;
+          } else {
+            const cropped = document.createElement('canvas');
+            cropped.width = cW;
+            cropped.height = cH;
+            const cCtx = cropped.getContext('2d');
+            if (cCtx) {
+              cCtx.imageSmoothingEnabled = false;
+              cCtx.drawImage(rawCanvas, cL, cT, cW, cH, 0, 0, cW, cH);
+              baseCanvas = cropped;
+            } else {
+              baseCanvas = rawCanvas;
+            }
+          }
+        } else {
+          baseCanvas = rawCanvas;
+        }
+      }
+
+      const analysis = analyzeCanvasBraceletGeometry(baseCanvas);
+      let referenceCanvas: HTMLCanvasElement = baseCanvas;
+      let preparedCanvas: HTMLCanvasElement = baseCanvas;
+      let detectedShape: BraceletShape = 'straight';
+      let sourceKind: BraceletSourceKind = suitability.requiresDedicatedAsset
+        ? 'lifestyle_unisolated'
+        : 'isolated_straight';
+      let appliedAngleDeg = 0;
+      let expectedThicknessPx: number | null = null;
+      let coreThicknessRatio = 0.78;
+
+      if (!suitability.requiresDedicatedAsset && analysis.isClosedLoop) {
+        // Closed circular/oval bracelet photo -> unwrap exact 156° gemstone-rich front arc
+        // using true elliptical arc-length & outward perpendicular normals (zero clasp, zero stretch).
+        const angleToUse = Math.abs(savedBaseAngleDeg) >= 2 ? savedBaseAngleDeg : 0;
+        const rotated =
+          Math.abs(angleToUse) >= 1
+            ? await rotateAndTrimToCanvas(trimmed, -angleToUse)
+            : baseCanvas;
+        referenceCanvas = rotated;
+        const unwrapped = unwrapClosedCircleBraceletToStrip(rotated);
+        if (unwrapped) {
+          preparedCanvas = unwrapped;
+        } else {
+          preparedCanvas = rotated;
+        }
+        detectedShape = 'closed_circle';
+        sourceKind = 'isolated_closed_loop';
+        appliedAngleDeg = Math.round(angleToUse);
+        coreThicknessRatio = 0.76;
+      } else if (!suitability.requiresDedicatedAsset) {
+        const effectiveAngleDeg =
+          Math.abs(savedBaseAngleDeg) >= 2
+            ? savedBaseAngleDeg
+            : analysis.elongation >= 1.55 && Math.abs(analysis.pcaDeg) >= 6.0
+              ? analysis.pcaDeg
+              : 0;
+
+        let leveled =
+          Math.abs(effectiveAngleDeg) >= 1
+            ? await rotateAndTrimToCanvas(trimmed, -effectiveAngleDeg)
+            : baseCanvas;
+
+        let archRatio = measureHorizontalArchRatio(leveled);
+        if (Math.abs(savedBaseAngleDeg) < 2 && archRatio < -0.055) {
+          const flippedBlob = await new Promise<Blob>((resolve) =>
+            leveled.toBlob((b) => resolve(b || trimmed), 'image/png')
+          );
+          leveled = await rotateAndTrimToCanvas(flippedBlob, 180);
+          archRatio = measureHorizontalArchRatio(leveled);
+        }
+
+        referenceCanvas = leveled;
+        appliedAngleDeg = Math.round(effectiveAngleDeg);
+
+        // Distortion-free perpendicular medial-spine unwrapping (handles both pre-arched 3D
+        // horseshoes and mildly curved wrist cutouts without shearing bars or bloating band height).
+        const lCtx = leveled.getContext('2d');
+        const lImg = lCtx?.getImageData(0, 0, leveled.width, leveled.height);
+        if (lImg) {
+          const unwrapped = unwrapPreArchedBraceletRgba(
+            lImg.data,
+            leveled.width,
+            leveled.height,
+            renderProfile.useCylindricalUnproject
+              ? {
+                  cylindricalUnproject: true,
+                  cylindricalHalfAngleDeg: renderProfile.cylindricalUnwrapHalfDeg ?? 76,
+                  cylindricalSourceSpanDeg: 84,
+                }
+              : undefined
+          );
+          const outCanvas = document.createElement('canvas');
+          outCanvas.width = unwrapped.buffer.width;
+          outCanvas.height = unwrapped.buffer.height;
+          const oCtx = outCanvas.getContext('2d');
+          if (oCtx) {
+            const outImg = oCtx.createImageData(
+              unwrapped.buffer.width,
+              unwrapped.buffer.height
+            );
+            outImg.data.set(unwrapped.buffer.data);
+            oCtx.putImageData(outImg, 0, 0);
+            preparedCanvas = outCanvas;
+          } else {
+            preparedCanvas = leveled;
+          }
+          expectedThicknessPx = unwrapped.spine?.p90ThicknessPx ?? null;
+          if (
+            typeof unwrapped.effectiveCoreThicknessRatio === 'number' &&
+            Number.isFinite(unwrapped.effectiveCoreThicknessRatio)
+          ) {
+            coreThicknessRatio = unwrapped.effectiveCoreThicknessRatio;
+          } else if (unwrapped.spine && unwrapped.spine.medianThicknessPx > 4) {
+            coreThicknessRatio = Math.max(
+              0.42,
+              Math.min(1, unwrapped.spine.medianThicknessPx / Math.max(1, preparedCanvas.height))
+            );
+          }
+          detectedShape = unwrapped.spine?.isPreArched
+            ? 'arc_curved'
+            : Math.abs(archRatio) < 0.022
+              ? 'straight'
+              : 'arc_curved';
+          sourceKind = unwrapped.spine?.isPreArched
+            ? 'isolated_pre_arched'
+            : 'isolated_straight';
+        } else {
+          const deArched = unarchBraceletBandCanvas(leveled);
+          preparedCanvas = deArched.canvas;
+          coreThicknessRatio = deArched.coreThicknessRatio;
+          detectedShape = Math.abs(archRatio) < 0.022 ? 'straight' : 'arc_curved';
+          sourceKind = detectedShape === 'arc_curved' ? 'isolated_pre_arched' : 'isolated_straight';
+        }
+      }
+
+      const maps = buildBraceletReliefMapsFromCanvas(preparedCanvas, maxDim, {
+        decontaminateWhiteFringe: detectedShape === 'closed_circle',
+        opticalDetailMode: renderProfile.opticalDetailMode,
+      });
+      const rearBandCanvas = buildRearBraceletBandCanvas(maps.albedoCanvas);
+
+      // Validate prepared AR texture strictly against source reference pixels
+      const refCtx = referenceCanvas.getContext('2d');
+      const refImg = refCtx?.getImageData(0, 0, referenceCanvas.width, referenceCanvas.height);
+      const prepCtx = maps.albedoCanvas.getContext('2d');
+      const prepImg = prepCtx?.getImageData(0, 0, maps.width, maps.height);
+
+      const fidelity: BraceletFidelityReport =
+        refImg && prepImg
+          ? validateBraceletFidelity({
+              source: {
+                data: refImg.data,
+                width: referenceCanvas.width,
+                height: referenceCanvas.height,
+              },
+              prepared: {
+                data: prepImg.data,
+                width: maps.width,
+                height: maps.height,
+              },
+              sourceKind,
+              expectedThicknessPx,
+              suitability,
+            })
+          : {
+              passed: !suitability.requiresDedicatedAsset,
+              score: suitability.requiresDedicatedAsset ? 0 : 0.85,
+              sourceKind,
+              requiresDedicatedAsset: suitability.requiresDedicatedAsset,
+              motifCountSource: 0,
+              motifCountPrepared: 0,
+              sequenceCorrelation: 1,
+              colorDriftPct: 0,
+              thicknessPreservationRatio: 1,
+              isLegacyPreArchedAsset: false,
+              warnings: suitability.reason ? [suitability.reason] : [],
+            };
+
+      // Detect colored gemstones presence for product identity record
+      let hasColoredGemstones = false;
+      if (prepImg) {
+        const pData = prepImg.data;
+        let coloredPx = 0;
+        let opaquePx = 0;
+        for (let i = 0; i < pData.length; i += 16) {
+          if (pData[i + 3] > 160) {
+            opaquePx++;
+            if (isColoredGemstoneRgb(pData[i], pData[i + 1], pData[i + 2])) {
+              coloredPx++;
+            }
+          }
+        }
+        hasColoredGemstones = opaquePx > 0 && coloredPx / opaquePx > 0.03;
+      }
+
+      const hexClean = (maps.metalHex || '#d4af37').replace('#', '');
+      const parsedHex =
+        hexClean.length === 6 ? parseInt(hexClean, 16) : 0xd4af37;
+      const metalRgb: [number, number, number] = [
+        (parsedHex >> 16) & 255,
+        (parsedHex >> 8) & 255,
+        parsedHex & 255,
+      ];
+
+      const trueBandAspect = maps.height / Math.max(1, maps.width);
+      const productAsset: BraceletProductAsset = {
+        sourceUrl: cleanUrl,
+        sourceKind,
+        sourceWidth: rawW,
+        sourceHeight: rawH,
+        preparedWidth: maps.width,
+        preparedHeight: maps.height,
+        trueBandAspect,
+        transparentRatio: suitability.transparentRatio,
+        metalRgb,
+        hasColoredGemstones,
+      };
+
+      const opticalDiagnostics: BraceletOpticalQualityReport | undefined =
+        rawImgData && prepImg
+          ? analyzeBraceletOpticalQuality({
+              source: {
+                data: rawImgData.data,
+                width: rawW,
+                height: rawH,
+              },
+              prepared: {
+                data: prepImg.data,
+                width: maps.width,
+                height: maps.height,
+              },
+              coreBandThicknessRatio: coreThicknessRatio,
+            })
+          : undefined;
+
+      return {
+        maps,
+        rearBandCanvas,
+        detectedShape,
+        bandAspect: trueBandAspect,
+        coreBandThicknessRatio: coreThicknessRatio,
+        appliedAngleDeg,
+        productAsset,
+        fidelity,
+        opticalDiagnostics,
+      };
+    } catch {
+      return null;
+    }
+  })().then((res) => {
+    if (!res) {
+      bracelet3DAssetsCache.delete(key);
+    }
+    return res;
+  });
+
+  bracelet3DAssetsCache.set(key, job);
   return job;
 }
 
@@ -2587,29 +3188,9 @@ export function normalizeEarringSpriteFromUrl(
 
   const job = (async (): Promise<NormalizedEarringSprite | null> => {
     try {
-      let source: EarringImageSource | null = null;
-      try {
-        const resp = await fetch(url, { mode: 'cors' });
-        if (resp.ok) {
-          source = await resp.blob();
-        }
-      } catch {
-        // Fall through to CORS HTMLImageElement loader
-      }
+      let source: EarringImageSource | null = await fetchSpriteBlobCached(url);
       if (!source) {
         source = await loadCorsImage(url);
-      }
-      if (!source && /^https?:\/\//i.test(url)) {
-        try {
-          const proxyResp = await fetch(
-            `/api/sprite-proxy?url=${encodeURIComponent(url)}`
-          );
-          if (proxyResp.ok) {
-            source = await proxyResp.blob();
-          }
-        } catch {
-          // Proxy unavailable in pure static mode
-        }
       }
       if (!source) return null;
 
@@ -2681,6 +3262,58 @@ async function downscaleImageForBgRemoval(
   }
 }
 
+type ImglyRemoveBackgroundFn = (
+  image: Blob | File | string,
+  config?: {
+    publicPath?: string;
+    model?: 'isnet' | 'isnet_fp16' | 'isnet_quint8';
+    proxyToWorker?: boolean;
+    rescale?: boolean;
+  }
+) => Promise<Blob>;
+
+const IMGLY_BG_REMOVAL_VERSION = '1.7.0';
+const IMGLY_BG_REMOVAL_DATA_PUBLIC_PATH =
+  `https://staticimgly.com/@imgly/background-removal-data/${IMGLY_BG_REMOVAL_VERSION}/dist/`;
+const IMGLY_BG_REMOVAL_CDN_URLS = [
+  `https://esm.sh/@imgly/background-removal@${IMGLY_BG_REMOVAL_VERSION}`,
+  `https://cdn.jsdelivr.net/npm/@imgly/background-removal@${IMGLY_BG_REMOVAL_VERSION}/+esm`,
+];
+
+let cachedRemoveBackgroundLoader: Promise<ImglyRemoveBackgroundFn> | null = null;
+
+async function loadRemoveBackgroundRuntime(): Promise<ImglyRemoveBackgroundFn> {
+  if (!cachedRemoveBackgroundLoader) {
+    cachedRemoveBackgroundLoader = (async () => {
+      let lastError: unknown = null;
+      for (const cdnUrl of IMGLY_BG_REMOVAL_CDN_URLS) {
+        try {
+          const mod = (await import(/* @vite-ignore */ cdnUrl)) as {
+            removeBackground?: ImglyRemoveBackgroundFn;
+            default?: ImglyRemoveBackgroundFn | { removeBackground?: ImglyRemoveBackgroundFn };
+          };
+          const fn =
+            typeof mod.removeBackground === 'function'
+              ? mod.removeBackground
+              : typeof mod.default === 'function'
+                ? mod.default
+                : typeof mod.default?.removeBackground === 'function'
+                  ? mod.default.removeBackground
+                  : null;
+          if (fn) return fn;
+        } catch (err) {
+          lastError = err;
+        }
+      }
+      cachedRemoveBackgroundLoader = null;
+      throw lastError instanceof Error
+        ? lastError
+        : new Error('Failed to load background removal runtime from CDN');
+    })();
+  }
+  return cachedRemoveBackgroundLoader;
+}
+
 /**
  * Non-blocking AI background removal using the lightweight quantized `isnet_quint8`
  * model inside a Web Worker (`proxyToWorker: true`) on up to 1600px resolution
@@ -2697,9 +3330,10 @@ export async function removeBackgroundFast(input: Blob | File): Promise<Blob> {
     }
   });
 
-  const { removeBackground } = await import('@imgly/background-removal');
+  const removeBackground = await loadRemoveBackgroundRuntime();
   try {
     return await removeBackground(prepared, {
+      publicPath: IMGLY_BG_REMOVAL_DATA_PUBLIC_PATH,
       model: 'isnet_quint8',
       proxyToWorker: true,
       rescale: true,
@@ -2707,6 +3341,7 @@ export async function removeBackgroundFast(input: Blob | File): Promise<Blob> {
   } catch {
     // Graceful fallback if a restricted WebView blocks Web Worker initialization
     return await removeBackground(prepared, {
+      publicPath: IMGLY_BG_REMOVAL_DATA_PUBLIC_PATH,
       model: 'isnet_quint8',
       proxyToWorker: false,
       rescale: true,
@@ -3709,27 +4344,7 @@ export function normalizeRingSpriteFromUrl(
 
   const job = (async (): Promise<NormalizedRingSprite | null> => {
     try {
-      let rawBlob: Blob | null = null;
-      try {
-        const resp = await fetch(url, { mode: 'cors' });
-        if (resp.ok) {
-          rawBlob = await resp.blob();
-        }
-      } catch {
-        // Fall through to proxy
-      }
-      if (!rawBlob && /^https?:\/\//i.test(url)) {
-        try {
-          const proxyResp = await fetch(
-            `/api/sprite-proxy?url=${encodeURIComponent(url)}`
-          );
-          if (proxyResp.ok) {
-            rawBlob = await proxyResp.blob();
-          }
-        } catch {
-          // Proxy unavailable in pure static mode
-        }
-      }
+      const rawBlob = await fetchSpriteBlobCached(url);
       if (!rawBlob) return null;
 
       const result = await autoNormalizeRingSprite(rawBlob);
@@ -3846,9 +4461,12 @@ export function buildRingReliefMapsFromCanvas(
       lumaArr[idx] = luma;
       satArr[idx] = sat;
 
-      // Определяем кристаллы/фианиты: высокая яркость + низкая насыщенность (белые/холодные грани)
+      // Определяем кристаллы/фианиты: как прозрачные белые камни, так и цветные самоцветы
+      // (изумруд, розовый фианит, сапфир, рубин) — чтобы цветные камни НЕ получали металлический блеск
       if (luma > 0.72 && sat < 0.18) {
         gemMask[idx] = Math.min(1, ((luma - 0.72) / 0.24) * (1 - sat / 0.22));
+      } else if (isColoredGemstoneRgb(rgba[p], rgba[p + 1], rgba[p + 2])) {
+        gemMask[idx] = Math.min(1, 0.72 + sat * 0.28);
       }
 
       // Собираем статистику металлического тона (исключаем глубокие тени и чистые белые блики камней)
@@ -4078,9 +4696,9 @@ export function buildRingReliefMapsFromCanvas(
       rImg.data[p + 2] = rByte;
       rImg.data[p + 3] = 255;
 
-      // Metalness: золотой/родиевый узор высокий (~0.88), а кристальные грани камня ниже (~0.26),
-      // чтобы фианиты отражали белый свет и не темнели как зеркало
-      const metal = Math.max(0.22, Math.min(0.94, 0.88 - gem * 0.62));
+      // Metalness: золотой/родиевый узор высокий (~0.86), а кристальные грани белых и цветных камней —
+      // диэлектрик (~0.06), чтобы изумруды/розовые фианиты/кристаллы сохраняли точный каталожный цвет
+      const metal = Math.max(0.06, Math.min(0.92, 0.86 - gem * 0.8));
       const mByte = Math.round(metal * 255);
       mImg.data[p] = mByte;
       mImg.data[p + 1] = mByte;
@@ -4144,6 +4762,431 @@ export function buildRingReliefMapsFromCanvas(
   };
 }
 
+/**
+ * Bracelet-specific PBR relief map generator (Phase 9 Fidelity):
+ * - Preserves 100% of original opaque jewelry pixels on `albedoCanvas` (zero color/shape mutation).
+ * - Dilates nearest opaque RGB colors into `alpha === 0` pixels so WebGL bilinear & mipmap filtering
+ *   never creates dark black halos around gemstones, prongs, or openwork link holes.
+ * - Separates faceted white CZs & colored gemstones (dielectric, crisp gloss, raised crown relief)
+ *   from polished gold prongs/bars/links (metallic luster & sharp micro-bevel normals).
+ */
+export function buildBraceletReliefMapsFromCanvas(
+  sourceCanvas: HTMLCanvasElement,
+  maxDim = 2048,
+  options?: { decontaminateWhiteFringe?: boolean; opticalDetailMode?: boolean }
+): RingReliefMaps {
+  const opticalDetail = Boolean(options?.opticalDetailMode);
+  const srcW = Math.max(2, sourceCanvas.width);
+  const srcH = Math.max(2, sourceCanvas.height);
+  const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+  const w = Math.max(16, Math.round(srcW * scale));
+  const h = Math.max(16, Math.round(srcH * scale));
+
+  // 1. Albedo canvas — preserves exact native pixel grid when no downscaling is needed,
+  //    applies adaptive luminance-only micro-acutance for softly focused macro cutouts,
+  //    cleans optional openwork white haze, and bleeds RGB into alpha=0 texels (zero edge halos).
+  const albedoCanvas = document.createElement('canvas');
+  albedoCanvas.width = w;
+  albedoCanvas.height = h;
+  const aCtx = albedoCanvas.getContext('2d')!;
+  if (w === srcW && h === srcH) {
+    aCtx.imageSmoothingEnabled = false;
+    aCtx.drawImage(sourceCanvas, 0, 0);
+  } else {
+    aCtx.imageSmoothingEnabled = true;
+    aCtx.imageSmoothingQuality = 'high';
+    aCtx.drawImage(sourceCanvas, 0, 0, w, h);
+  }
+
+  const imgData = aCtx.getImageData(0, 0, w, h);
+  const rgba = imgData.data;
+  if (options?.decontaminateWhiteFringe) {
+    decontaminateOpenworkWhiteFringeInPlace(rgba, w, h);
+  }
+  applyOpticalMicroAcutanceInPlace(
+    rgba,
+    w,
+    h,
+    opticalDetail ? { dualScale: true } : undefined
+  );
+  bleedTransparentRgbEdgesInPlace(rgba, w, h, 3);
+  aCtx.putImageData(imgData, 0, 0);
+
+  const count = w * h;
+  const alphaArr = new Float32Array(count);
+  const lumaArr = new Float32Array(count);
+  const satArr = new Float32Array(count);
+  const rawGemMask = new Float32Array(count);
+
+  let metalR = 0;
+  let metalG = 0;
+  let metalB = 0;
+  let metalW = 0;
+  let warmScore = 0;
+  let roseScore = 0;
+  let coolScore = 0;
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      const p = idx * 4;
+      const a = rgba[p + 3] / 255;
+      alphaArr[idx] = a;
+      if (a < 0.08) continue;
+
+      const r = rgba[p] / 255;
+      const g = rgba[p + 1] / 255;
+      const b = rgba[p + 2] / 255;
+      const maxC = Math.max(r, g, b);
+      const minC = Math.min(r, g, b);
+      const delta = maxC - minC;
+      const sat = maxC > 0.001 ? delta / maxC : 0;
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+
+      lumaArr[idx] = luma;
+      satArr[idx] = sat;
+
+      // Classify both bright white CZ facets, neutral mid-tone stone facets, and colored gemstones
+      if (luma > 0.66 && sat < 0.2) {
+        rawGemMask[idx] = Math.min(1, ((luma - 0.66) / 0.24) * (1 - sat / 0.24));
+      } else if (isColoredGemstoneRgb(rgba[p], rgba[p + 1], rgba[p + 2])) {
+        rawGemMask[idx] = Math.min(1, 0.78 + sat * 0.22);
+      } else if (
+        opticalDetail
+          ? luma > 0.3 && sat < 0.21
+          : luma > 0.44 && sat < 0.11
+      ) {
+        // Potential shaded interior facet inside a white CZ stone (verified against neighboring bright CZ facets below)
+        rawGemMask[idx] = 0.32;
+      }
+
+      if (a > 0.75 && luma > 0.22 && luma < 0.88 && rawGemMask[idx] < 0.3) {
+        const wSample = a * (0.4 + sat * 1.45);
+        metalR += r * wSample;
+        metalG += g * wSample;
+        metalB += b * wSample;
+        metalW += wSample;
+
+        if (r > b + 0.1 && g > b + 0.05) {
+          if (r - g > 0.14) roseScore += wSample;
+          else warmScore += wSample;
+        } else if (delta < 0.11) {
+          coolScore += wSample;
+        }
+      }
+    }
+  }
+
+  // Promote strictly neutral shaded facets touching bright white CZ facets
+  // (1-pass 3x3 default; 2-pass strictly neutral promotion for BP001 prevents dark CZ pavilion facets from turning metallic)
+  const gemMask = new Float32Array(count);
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - 1);
+    const y1 = Math.min(h - 1, y + 1);
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      const g0 = rawGemMask[idx];
+      if (g0 >= 0.45) {
+        gemMask[idx] = g0;
+      } else if (g0 > 0.2) {
+        const x0 = Math.max(0, x - 1);
+        const x1 = Math.min(w - 1, x + 1);
+        let maxNbr = 0;
+        for (let ny = y0; ny <= y1; ny++) {
+          for (let nx = x0; nx <= x1; nx++) {
+            const ng = rawGemMask[ny * w + nx];
+            if (ng > maxNbr) maxNbr = ng;
+          }
+        }
+        gemMask[idx] = maxNbr > 0.65 ? (opticalDetail ? 0.82 : 0.68) : 0.0;
+      }
+    }
+  }
+  if (opticalDetail) {
+    const pass2Updates: number[] = [];
+    for (let y = 0; y < h; y++) {
+      const y0 = Math.max(0, y - 1);
+      const y1 = Math.min(h - 1, y + 1);
+      for (let x = 0; x < w; x++) {
+        const idx = y * w + x;
+        if (gemMask[idx] > 0 || rawGemMask[idx] <= 0.2) continue;
+        const x0 = Math.max(0, x - 1);
+        const x1 = Math.min(w - 1, x + 1);
+        let maxNbr = 0;
+        for (let ny = y0; ny <= y1; ny++) {
+          for (let nx = x0; nx <= x1; nx++) {
+            const ng = gemMask[ny * w + nx];
+            if (ng > maxNbr) maxNbr = ng;
+          }
+        }
+        if (maxNbr >= 0.65) pass2Updates.push(idx);
+      }
+    }
+    for (const idx of pass2Updates) {
+      gemMask[idx] = 0.72;
+    }
+  }
+
+  // 2. Subtle edge bevel around outer prongs, settings, and openwork cutouts
+  const edgeBevel = new Float32Array(count);
+  const BEVEL_R = Math.max(2, Math.min(4, Math.round(Math.min(w, h) * 0.024)));
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      if (alphaArr[idx] < 0.12) continue;
+
+      let minDist = BEVEL_R + 1;
+      const y0 = Math.max(0, y - BEVEL_R);
+      const y1 = Math.min(h - 1, y + BEVEL_R);
+      const x0 = Math.max(0, x - BEVEL_R);
+      const x1 = Math.min(w - 1, x + BEVEL_R);
+
+      for (let ny = y0; ny <= y1; ny++) {
+        const dy = ny - y;
+        for (let nx = x0; nx <= x1; nx++) {
+          if (alphaArr[ny * w + nx] < 0.18) {
+            const dx = nx - x;
+            const d = Math.hypot(dx, dy);
+            if (d < minDist) minDist = d;
+          }
+        }
+      }
+
+      const t = Math.min(1, minDist / BEVEL_R);
+      edgeBevel[idx] = 0.22 + 0.78 * (t * t * (3 - 2 * t));
+    }
+  }
+
+  // 3. Sharp micro-facet height map preserving distinct stones, prongs, and gold bar relief
+  const rawHeight = new Float32Array(count);
+  for (let y = 0; y < h; y++) {
+    const ym1 = Math.max(0, y - 1);
+    const yp1 = Math.min(h - 1, y + 1);
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      if (alphaArr[idx] < 0.12) {
+        rawHeight[idx] = 0;
+        continue;
+      }
+      const xm1 = Math.max(0, x - 1);
+      const xp1 = Math.min(w - 1, x + 1);
+
+      const cLuma = lumaArr[idx];
+      const nbrLuma =
+        (lumaArr[ym1 * w + x] +
+          lumaArr[yp1 * w + x] +
+          lumaArr[y * w + xm1] +
+          lumaArr[y * w + xp1]) *
+        0.25;
+      const microFacet = Math.max(-0.22, Math.min(0.28, (cLuma - nbrLuma) * 1.45));
+
+      const ny = (y / Math.max(1, h - 1) - 0.5) * 2;
+      const crownProfile = Math.max(0.82, 1 - ny * ny * 0.16);
+
+      // Distinct height tiers: recessed gallery ~0.22, gold prongs/bars ~0.54..0.76, raised stone crowns ~0.84..1.0
+      const baseH =
+        0.22 +
+        Math.pow(cLuma, 0.9) * 0.44 +
+        microFacet * 0.42 +
+        gemMask[idx] * 0.26;
+      rawHeight[idx] = Math.max(0.06, Math.min(1, baseH * edgeBevel[idx] * crownProfile));
+    }
+  }
+
+  // 4. Preserve 82% crisp stone/prong micro-facets with light 18% smoothing for clean grazing-angle normals
+  const smoothHeight = new Float32Array(count);
+  for (let y = 0; y < h; y++) {
+    const ym1 = Math.max(0, y - 1);
+    const yp1 = Math.min(h - 1, y + 1);
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      if (alphaArr[idx] < 0.12) continue;
+      const xm1 = Math.max(0, x - 1);
+      const xp1 = Math.min(w - 1, x + 1);
+
+      const blur =
+        (rawHeight[ym1 * w + xm1] +
+          rawHeight[ym1 * w + x] * 2 +
+          rawHeight[ym1 * w + xp1] +
+          rawHeight[y * w + xm1] * 2 +
+          rawHeight[idx] * 4 +
+          rawHeight[y * w + xp1] * 2 +
+          rawHeight[yp1 * w + xm1] +
+          rawHeight[yp1 * w + x] * 2 +
+          rawHeight[yp1 * w + xp1]) /
+        16;
+
+      const hSmoothW = opticalDetail ? 0.08 : 0.18;
+      smoothHeight[idx] = blur * hSmoothW + rawHeight[idx] * (1 - hSmoothW);
+    }
+  }
+
+  const heightCanvas = document.createElement('canvas');
+  heightCanvas.width = w;
+  heightCanvas.height = h;
+  const hCtx = heightCanvas.getContext('2d')!;
+  const hImg = hCtx.createImageData(w, h);
+
+  const normalCanvas = document.createElement('canvas');
+  normalCanvas.width = w;
+  normalCanvas.height = h;
+  const nCtx = normalCanvas.getContext('2d')!;
+  const nImg = nCtx.createImageData(w, h);
+
+  const roughnessCanvas = document.createElement('canvas');
+  roughnessCanvas.width = w;
+  roughnessCanvas.height = h;
+  const rCtx = roughnessCanvas.getContext('2d')!;
+  const rImg = rCtx.createImageData(w, h);
+
+  const metalnessCanvas = document.createElement('canvas');
+  metalnessCanvas.width = w;
+  metalnessCanvas.height = h;
+  const mCtx = metalnessCanvas.getContext('2d')!;
+  const mImg = mCtx.createImageData(w, h);
+
+  const NORMAL_STRENGTH = opticalDetail ? 2.35 : 1.95;
+
+  for (let y = 0; y < h; y++) {
+    const ym1 = Math.max(0, y - 1);
+    const yp1 = Math.min(h - 1, y + 1);
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      const p = idx * 4;
+      const a = alphaArr[idx];
+
+      if (a < 0.08) {
+        hImg.data[p] = 0;
+        hImg.data[p + 1] = 0;
+        hImg.data[p + 2] = 0;
+        hImg.data[p + 3] = 255;
+
+        nImg.data[p] = 128;
+        nImg.data[p + 1] = 128;
+        nImg.data[p + 2] = 255;
+        nImg.data[p + 3] = 255;
+
+        rImg.data[p] = 96;
+        rImg.data[p + 1] = 96;
+        rImg.data[p + 2] = 96;
+        rImg.data[p + 3] = 255;
+
+        mImg.data[p] = 224;
+        mImg.data[p + 1] = 224;
+        mImg.data[p + 2] = 224;
+        mImg.data[p + 3] = 255;
+        continue;
+      }
+
+      const hVal = smoothHeight[idx];
+      const hByte = Math.max(0, Math.min(255, Math.round(hVal * 255)));
+      hImg.data[p] = hByte;
+      hImg.data[p + 1] = hByte;
+      hImg.data[p + 2] = hByte;
+      hImg.data[p + 3] = 255;
+
+      const xm1 = Math.max(0, x - 1);
+      const xp1 = Math.min(w - 1, x + 1);
+
+      const tl = smoothHeight[ym1 * w + xm1];
+      const tc = smoothHeight[ym1 * w + x];
+      const tr = smoothHeight[ym1 * w + xp1];
+      const ml = smoothHeight[y * w + xm1];
+      const mr = smoothHeight[y * w + xp1];
+      const bl = smoothHeight[yp1 * w + xm1];
+      const bc = smoothHeight[yp1 * w + x];
+      const br = smoothHeight[yp1 * w + xp1];
+
+      const dX = (tr + 2 * mr + br) - (tl + 2 * ml + bl);
+      const dY = (bl + 2 * bc + br) - (tl + 2 * tc + tr);
+
+      let nx = -dX * NORMAL_STRENGTH;
+      let ny = dY * NORMAL_STRENGTH;
+      let nz = 1.0;
+      const len = Math.hypot(nx, ny, nz) || 1;
+      nx /= len;
+      ny /= len;
+      nz /= len;
+
+      nImg.data[p] = Math.round((nx * 0.5 + 0.5) * 255);
+      nImg.data[p + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      nImg.data[p + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      nImg.data[p + 3] = 255;
+
+      // Clear separation: faceted gemstones ultra-glossy (~0.08..0.14), polished gold (~0.20..0.30), recessed settings (~0.48)
+      const gem = gemMask[idx];
+      const luma = lumaArr[idx];
+      const rough = Math.max(
+        0.07,
+        Math.min(0.56, 0.4 - luma * 0.22 - gem * 0.18 + (1 - hVal) * 0.14)
+      );
+      const rByte = Math.round(rough * 255);
+      rImg.data[p] = rByte;
+      rImg.data[p + 1] = rByte;
+      rImg.data[p + 2] = rByte;
+      rImg.data[p + 3] = 255;
+
+      // Gold settings metallic (~0.90), white & colored gemstones strictly dielectric (~0.04)
+      const metal = Math.max(0.04, Math.min(0.94, 0.9 - gem * 0.86));
+      const mByte = Math.round(metal * 255);
+      mImg.data[p] = mByte;
+      mImg.data[p + 1] = mByte;
+      mImg.data[p + 2] = mByte;
+      mImg.data[p + 3] = 255;
+    }
+  }
+
+  hCtx.putImageData(hImg, 0, 0);
+  nCtx.putImageData(nImg, 0, 0);
+  rCtx.putImageData(rImg, 0, 0);
+  mCtx.putImageData(mImg, 0, 0);
+
+  let detectedMetalTone: Exclude<SpriteMetalTone, 'mixed'> = 'yellow_gold';
+  if (coolScore > warmScore * 1.15 && coolScore > roseScore * 1.15) {
+    detectedMetalTone = 'silver';
+  } else if (roseScore > warmScore * 0.95 && roseScore > coolScore) {
+    detectedMetalTone = 'rose_gold';
+  }
+
+  const defaultHexByTone: Record<
+    Exclude<SpriteMetalTone, 'mixed'>,
+    [number, number, number]
+  > = {
+    yellow_gold: [232, 194, 108],
+    rose_gold: [224, 165, 134],
+    silver: [218, 224, 232],
+  };
+  const fallbackRgb = defaultHexByTone[detectedMetalTone];
+  let outR = fallbackRgb[0];
+  let outG = fallbackRgb[1];
+  let outB = fallbackRgb[2];
+  if (metalW > 12) {
+    const avgR = Math.min(255, (metalR / metalW) * 255 * 1.06);
+    const avgG = Math.min(255, (metalG / metalW) * 255 * 1.06);
+    const avgB = Math.min(255, (metalB / metalW) * 255 * 1.06);
+    outR = Math.round(avgR * 0.65 + fallbackRgb[0] * 0.35);
+    outG = Math.round(avgG * 0.65 + fallbackRgb[1] * 0.35);
+    outB = Math.round(avgB * 0.65 + fallbackRgb[2] * 0.35);
+  }
+  const toHex = (n: number) =>
+    Math.max(0, Math.min(255, n)).toString(16).padStart(2, '0');
+  const metalHex = `#${toHex(outR)}${toHex(outG)}${toHex(outB)}`;
+
+  return {
+    albedoCanvas,
+    heightCanvas,
+    normalCanvas,
+    roughnessCanvas,
+    metalnessCanvas,
+    detectedMetalTone,
+    metalHex,
+    shoulderHeightRatio: 0.68,
+    aspect: h / Math.max(1, w),
+    width: w,
+    height: h,
+  };
+}
+
 const ringReliefCache = new Map<string, Promise<RingReliefMaps | null>>();
 
 /**
@@ -4160,23 +5203,7 @@ export function generateRingReliefMapsFromUrl(
 
   const job = (async (): Promise<RingReliefMaps | null> => {
     try {
-      let blob: Blob | null = null;
-      try {
-        const resp = await fetch(url, { mode: 'cors' });
-        if (resp.ok) blob = await resp.blob();
-      } catch {
-        // Переходим на локальный прокси при CORS
-      }
-      if (!blob && /^https?:\/\//i.test(url)) {
-        try {
-          const proxyResp = await fetch(
-            `/api/sprite-proxy?url=${encodeURIComponent(url)}`
-          );
-          if (proxyResp.ok) blob = await proxyResp.blob();
-        } catch {
-          // Прокси недоступен в статическом режиме
-        }
-      }
+      const blob = await fetchSpriteBlobCached(url);
       if (!blob) return null;
 
       const bmp = await createImageBitmap(blob);
@@ -4258,23 +5285,7 @@ export function redrapeChainSpriteFromUrl(
 
   const job = (async (): Promise<NormalizedChainLengthSprite | null> => {
     try {
-      let blob: Blob | null = null;
-      try {
-        const resp = await fetch(url, { mode: 'cors' });
-        if (resp.ok) blob = await resp.blob();
-      } catch {
-        // Fall through to proxy
-      }
-      if (!blob && /^https?:\/\//i.test(url)) {
-        try {
-          const proxyResp = await fetch(
-            `/api/sprite-proxy?url=${encodeURIComponent(url)}`
-          );
-          if (proxyResp.ok) blob = await proxyResp.blob();
-        } catch {
-          // Proxy unavailable
-        }
-      }
+      const blob = await fetchSpriteBlobCached(url);
       if (!blob) return null;
 
       const bmp = await createImageBitmap(blob);

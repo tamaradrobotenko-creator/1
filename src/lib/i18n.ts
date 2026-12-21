@@ -1516,6 +1516,15 @@ export function localizeVariantSize(
 ): string {
   const trimmed = (raw || '').trim();
   if (!trimmed) return '';
+  // Format adjustable lengths with extender (e.g. "45+5 см" -> "45 + 5 см")
+  const adjMatch = trimmed.match(
+    /^(\d+(?:[.,]\d+)?)\s*\+\s*(\d+(?:[.,]\d+)?)\s*(?:см|cm)?$/i
+  );
+  if (adjMatch) {
+    const base = adjMatch[1].replace(',', '.');
+    const ext = adjMatch[2].replace(',', '.');
+    return lang === 'EN' ? `${base} + ${ext} cm` : `${base} + ${ext} см`;
+  }
   // Never alter numeric sizes or numeric dimensions
   if (/^\d+(?:[.,]\d+)?(?:\s*[-–—]\s*\d+(?:[.,]\d+)?)?(?:\s*(?:см|мм|cm|mm))?$/i.test(trimmed)) {
     return trimmed;

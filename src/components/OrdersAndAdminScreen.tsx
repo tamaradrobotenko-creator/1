@@ -845,9 +845,11 @@ export const OrdersAndAdminScreen: React.FC<OrdersAndAdminScreenProps> = ({
                         <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px]">
                           <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#FAF7F2] dark:bg-[#16141B] border border-[#E5DDD0] dark:border-[#393444] text-[#2D2A33] dark:text-[#E6E0EC]">
                             <Truck className="w-3 h-3 text-[#9A7426] dark:text-[#D9B77A] shrink-0" />
-                            <span className="truncate max-w-[260px]">
+                            <span className="truncate max-w-[320px]">
                               {ord.deliveryMethod === 'SELF_PICKUP'
-                                ? PICKUP_NAMES[lang][ord.pickupLocation]
+                                ? ord.branchOrAddress ||
+                                  PICKUP_NAMES[lang][ord.pickupLocation] ||
+                                  t(lang, 'selfPickup')
                                 : `${CARRIER_NAMES[lang][ord.carrier]} · ${ord.city}, ${ord.branchOrAddress}`}
                             </span>
                           </span>

@@ -1,27 +1,41 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Box,
   Camera,
   ChevronDown,
-  ChevronUp,
   Clock,
+  Gem,
   Heart,
   RotateCcw,
+  Ruler,
   Search,
   SlidersHorizontal,
   Sparkles,
-  Star,
   X,
 } from 'lucide-react';
 import { HERO_BANNER_IMAGE } from '../data/catalog';
 import { ArLayerValidationState } from '../lib/arValidation';
 import {
   ActiveFacetSelection,
+  BRACELET_LENGTH_ADJUSTABLE_KEY,
   computeDisjunctiveFacetCounts,
+  getAvailableBraceletLengthKeys,
   getFilterGroupsForSelection,
   isBroochGroup,
+  matchesBraceletLengthKey,
+  matchesDynamicStoneColorSlug,
   matchesFacetSelection,
 } from '../lib/filters';
+import {
+  CatalogCategoryRecord,
+  DEFAULT_CATALOG_CATEGORIES,
+  DEFAULT_STONE_COLORS,
+  StoneColorRecord,
+  TAXONOMY_UPDATED_EVENT,
+  buildStorefrontGroupsFromTaxonomy,
+  fetchCatalogTaxonomy,
+  getStoneColorLabel,
+} from '../services/catalogTaxonomy';
 import {
   CATEGORY_NAMES,
   formatProductCoating,
@@ -85,19 +99,64 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
   const [sortMode, setSortMode] = useState<SortMode>('DEFAULT');
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [facetSelection, setFacetSelection] = useState<ActiveFacetSelection>({});
-
-  const visibleGroups = useMemo(
-    () =>
-      storefrontConfig.groups
-        .filter((g) => g.visible)
-        .sort((a, b) => a.sortOrder - b.sortOrder),
-    [storefrontConfig.groups]
+  const [dynamicCategories, setDynamicCategories] = useState<CatalogCategoryRecord[]>(
+    DEFAULT_CATALOG_CATEGORIES
   );
+  const [dynamicStoneColors, setDynamicStoneColors] = useState<StoneColorRecord[]>(
+    DEFAULT_STONE_COLORS
+  );
+  const [braceletStoneColor, setBraceletStoneColor] = useState<string>('ALL');
+  const [braceletLength, setBraceletLength] = useState<string>('ALL');
 
-  const selectedGroup: StorefrontGroup | null = useMemo(
+  useEffect(() => {
+    let cancelled = false;
+    const syncTaxonomy = async () => {
+      try {
+        const snap = await fetchCatalogTaxonomy();
+        if (cancelled) return;
+        setDynamicCategories(snap.categories);
+        setDynamicStoneColors(snap.stoneColors);
+      } catch {
+        // non-fatal
+      }
+    };
+    void syncTaxonomy();
+    const onUpdated = () => {
+      void syncTaxonomy();
+    };
+    window.addEventListener(TAXONOMY_UPDATED_EVENT, onUpdated);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(TAXONOMY_UPDATED_EVENT, onUpdated);
+    };
+  }, []);
+
+  const visibleGroups = useMemo(() => {
+    if (dynamicCategories.length > 0) {
+      return buildStorefrontGroupsFromTaxonomy(dynamicCategories, lang);
+    }
+    return storefrontConfig.groups
+      .filter((g) => g.visible)
+      .sort((a, b) => a.sortOrder - b.sortOrder)
+      .map((g) => ({ ...g, categorySlug: '' }));
+  }, [dynamicCategories, storefrontConfig.groups, lang]);
+
+  const selectedGroup: (StorefrontGroup & { categorySlug?: string }) | null = useMemo(
     () => visibleGroups.find((g) => g.id === selectedGroupId) ?? null,
     [visibleGroups, selectedGroupId]
   );
+
+  const isBraceletsSelected = useMemo(() => {
+    if (!selectedGroup) return false;
+    const slug = (selectedGroup.categorySlug || '').toLowerCase();
+    return (
+      selectedGroup.builtInCategory === 'BRACELETS' ||
+      selectedGroup.id === 'group_bracelets' ||
+      slug === 'bracelet' ||
+      slug === 'bracelets' ||
+      slug === 'anklet'
+    );
+  }, [selectedGroup]);
 
   const filterGroups = useMemo(
     () => getFilterGroupsForSelection(selectedGroup),
@@ -106,7 +165,10 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
 
   const handleGroupChange = (groupId: string) => {
     onSelectGroupId(groupId);
+    setFiltersOpen(false);
     setFacetSelection({});
+    setBraceletStoneColor('ALL');
+    setBraceletLength('ALL');
   };
 
   // Base products matching published + group + instant SKU/text search (before parameter facets)
@@ -155,6 +217,11 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
 
       // If user explicitly searches by exact/partial SKU, don't hide it behind a category tab
       if (selectedGroup && !searchMatch.matchedBySku) {
+        const slug = (selectedGroup.categorySlug || '').trim().toLowerCase();
+        const matchesRawCategory =
+          Boolean(slug) && (p.rawCategory || '').trim().toLowerCase() === slug;
+        const matchesDynamicGroupId =
+          Boolean(slug) && p.groupIds.includes(`cat_${slug}`);
         const matchesGroupId = p.groupIds.includes(selectedGroup.id);
         const matchesBuiltIn =
           selectedGroup.builtInCategory !== null &&
@@ -164,7 +231,13 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
           `${p.name} ${p.collection} ${p.description} ${p.silhouette}`
             .toLowerCase()
             .includes('брош');
-        if (!matchesGroupId && !matchesBuiltIn && !matchesBroochText) {
+        if (
+          !matchesRawCategory &&
+          !matchesDynamicGroupId &&
+          !matchesGroupId &&
+          !matchesBuiltIn &&
+          !matchesBroochText
+        ) {
           continue;
         }
       }
@@ -178,6 +251,54 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
     return { groupAndSearchProducts: matched, searchScores: scores };
   }, [products, selectedGroup, searchQuery]);
 
+  // Bracelet-specific dynamic length options and live cross-filtered counts
+  const braceletLengthOptions = useMemo(
+    () =>
+      isBraceletsSelected
+        ? getAvailableBraceletLengthKeys(groupAndSearchProducts)
+        : [],
+    [isBraceletsSelected, groupAndSearchProducts]
+  );
+
+  const braceletStoneColorCounts = useMemo(() => {
+    if (!isBraceletsSelected) return {} as Record<string, number>;
+    const eligible = groupAndSearchProducts.filter((p) =>
+      matchesBraceletLengthKey(p, braceletLength)
+    );
+    const counts: Record<string, number> = { ALL: eligible.length };
+    for (const sc of dynamicStoneColors) {
+      counts[sc.slug] = eligible.filter((p) =>
+        matchesDynamicStoneColorSlug(p, sc.slug, dynamicStoneColors)
+      ).length;
+    }
+    return counts;
+  }, [
+    isBraceletsSelected,
+    groupAndSearchProducts,
+    braceletLength,
+    dynamicStoneColors,
+  ]);
+
+  const braceletLengthCounts = useMemo(() => {
+    if (!isBraceletsSelected) return {} as Record<string, number>;
+    const eligible = groupAndSearchProducts.filter((p) =>
+      matchesDynamicStoneColorSlug(p, braceletStoneColor, dynamicStoneColors)
+    );
+    const counts: Record<string, number> = { ALL: eligible.length };
+    for (const lenKey of braceletLengthOptions) {
+      counts[lenKey] = eligible.filter((p) =>
+        matchesBraceletLengthKey(p, lenKey)
+      ).length;
+    }
+    return counts;
+  }, [
+    isBraceletsSelected,
+    groupAndSearchProducts,
+    braceletStoneColor,
+    dynamicStoneColors,
+    braceletLengthOptions,
+  ]);
+
   // Disjunctive facet counts (OR inside group, AND across groups, keeping 0 options)
   const facetCounts = useMemo(
     () =>
@@ -189,16 +310,37 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
     [groupAndSearchProducts, filterGroups, facetSelection]
   );
 
-  const activeFilterCount = useMemo(
-    () =>
-      Object.values(facetSelection).reduce((sum, arr) => sum + arr.length, 0),
-    [facetSelection]
-  );
+  const activeFilterCount = useMemo(() => {
+    const base = Object.values(facetSelection).reduce(
+      (sum, arr) => sum + arr.length,
+      0
+    );
+    const braceletExtras = isBraceletsSelected
+      ? (braceletStoneColor !== 'ALL' ? 1 : 0) +
+        (braceletLength !== 'ALL' ? 1 : 0)
+      : 0;
+    return base + braceletExtras;
+  }, [facetSelection, isBraceletsSelected, braceletStoneColor, braceletLength]);
 
   const filteredAndSorted = useMemo(() => {
-    const matched = groupAndSearchProducts.filter((p) =>
-      matchesFacetSelection(p, facetSelection)
-    );
+    const matched = groupAndSearchProducts.filter((p) => {
+      if (!matchesFacetSelection(p, facetSelection)) return false;
+      if (isBraceletsSelected) {
+        if (
+          braceletStoneColor !== 'ALL' &&
+          !matchesDynamicStoneColorSlug(p, braceletStoneColor, dynamicStoneColors)
+        ) {
+          return false;
+        }
+        if (
+          braceletLength !== 'ALL' &&
+          !matchesBraceletLengthKey(p, braceletLength)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
     const list = [...matched];
     const hasSearch = searchQuery.trim().length > 0;
     switch (sortMode) {
@@ -229,6 +371,10 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
   }, [
     groupAndSearchProducts,
     facetSelection,
+    isBraceletsSelected,
+    braceletStoneColor,
+    braceletLength,
+    dynamicStoneColors,
     sortMode,
     searchQuery,
     searchScores,
@@ -429,13 +575,13 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
                   : 'bg-[#FFFFFF] dark:bg-[#0E0E12] text-[#2B2830] dark:text-[#ECE8E1] border-[#E2DACB] dark:border-[#26262F] hover:border-[#B99242] dark:hover:border-[#D8B979]/60 font-medium'
               }`}
             >
-              {getStorefrontGroupTitle(group, lang)}
+              {group.categorySlug ? group.title : getStorefrontGroupTitle(group, lang)}
             </button>
           );
         })}
       </div>
 
-      {/* Collapsible Parameter Filter Pill Button */}
+      {/* Collapsible Parameter Filter Pill Button (unified across all categories including Bracelets & Rings) */}
       <div className="flex items-center gap-2">
         <button
           type="button"
@@ -450,48 +596,194 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
           <SlidersHorizontal className="w-3.5 h-3.5 text-[#9A7426] dark:text-[#E5C57B]" />
           <span>{t(lang, 'filterByParams')}</span>
           {activeFilterCount > 0 && (
-            <span className="tabular-nums text-[#8F6A20] dark:text-[#E5C57B] font-semibold">
-              · {activeFilterCount}
+            <span className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1.5 rounded-full bg-[#E5C57B] text-[#14120E] text-[10.5px] font-bold tabular-nums leading-none">
+              {activeFilterCount}
             </span>
           )}
-          {filtersOpen ? (
-            <ChevronUp className="w-3.5 h-3.5 text-[#6B6572] dark:text-[#A9A5AE]" />
-          ) : (
-            <ChevronDown className="w-3.5 h-3.5 text-[#6B6572] dark:text-[#A9A5AE]" />
-          )}
+          <ChevronDown
+            className={`w-3.5 h-3.5 text-[#6B6572] dark:text-[#A9A5AE] transition-transform duration-200 ${
+              filtersOpen ? 'rotate-180' : ''
+            }`}
+          />
         </button>
       </div>
 
-      {/* Expandable Facet Parameter Filters Panel */}
-      {filtersOpen && (
-        <div className="rounded-[22px] bg-[#FFFFFF] dark:bg-[#101015] border border-[#E5DDD0] dark:border-[#262530] p-4 sm:p-5 space-y-4">
-          <div className="flex items-center justify-between gap-3">
-            <h2 className="font-serif text-lg font-semibold text-[#18161B] dark:text-[#F5F2EC]">
-              {selectedGroup
-                ? getStorefrontGroupTitle(selectedGroup, lang)
-                : t(lang, 'filterByParams')}
-            </h2>
-            {activeFilterCount > 0 && (
-              <button
-                type="button"
-                onClick={() => setFacetSelection({})}
-                className="inline-flex items-center gap-1.5 min-h-[34px] px-3 rounded-full bg-[#F2EDE4] dark:bg-[#1A1922] border border-[#DDD4C4] dark:border-[#2E2D38] text-xs text-[#7A5915] dark:text-[#F5DFB0] hover:border-[#B99242] dark:hover:border-[#E5C57B]"
-              >
-                <RotateCcw className="w-3 h-3" />
-                <span>{t(lang, 'resetFilters')}</span>
-              </button>
-            )}
-          </div>
+      {/* Smoothly Expandable Parameter Filters Panel (Bracelet Stone Color + Length, or Category Facets) */}
+      <div
+        className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out ${
+          filtersOpen
+            ? 'grid-rows-[1fr] opacity-100'
+            : 'grid-rows-[0fr] opacity-0 pointer-events-none !mt-0'
+        }`}
+        aria-hidden={!filtersOpen}
+      >
+        <div className="overflow-hidden">
+          <div className="rounded-[22px] bg-[#FFFFFF] dark:bg-[#101015] border border-[#E5DDD0] dark:border-[#262530] p-4 sm:p-5 space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <h2 className="font-serif text-lg font-semibold text-[#18161B] dark:text-[#F5F2EC]">
+                {selectedGroup
+                  ? selectedGroup.categorySlug
+                    ? selectedGroup.title
+                    : getStorefrontGroupTitle(selectedGroup, lang)
+                  : t(lang, 'filterByParams')}
+              </h2>
+              {activeFilterCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFacetSelection({});
+                    setBraceletStoneColor('ALL');
+                    setBraceletLength('ALL');
+                  }}
+                  className="inline-flex items-center gap-1.5 min-h-[34px] px-3 rounded-full bg-[#F2EDE4] dark:bg-[#1A1922] border border-[#DDD4C4] dark:border-[#2E2D38] text-xs text-[#7A5915] dark:text-[#F5DFB0] hover:border-[#B99242] dark:hover:border-[#E5C57B]"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>{t(lang, 'resetFilters')}</span>
+                </button>
+              )}
+            </div>
 
-          {filterGroups.length === 0 ? (
-            <p className="text-xs text-[#6B6572] dark:text-[#9C97A2]">
-              {selectedGroup
-                ? t(lang, 'noFiltersForGroup')
-                : t(lang, 'selectCategoryForFilters')}
-            </p>
-          ) : (
-            <div className="space-y-4">
-              {filterGroups.map((group) => {
+            {isBraceletsSelected && (
+              <div className="space-y-3.5">
+                {/* 1. Dynamic Stone Color Filter */}
+                <div className="space-y-2">
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-[#5D5863] dark:text-[#A9A5AE]">
+                    <Gem className="w-3.5 h-3.5 text-[#9A7426] dark:text-[#E5C57B]" />
+                    <span>
+                      {lang === 'UA'
+                        ? 'Колір каменя'
+                        : lang === 'EN'
+                          ? 'Stone Color'
+                          : 'Цвет камня'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setBraceletStoneColor('ALL')}
+                      className={`inline-flex items-center gap-1.5 min-h-[32px] px-3 rounded-full text-xs border transition-colors ${
+                        braceletStoneColor === 'ALL'
+                          ? 'bg-[#E5C57B] text-[#14120E] border-[#E5C57B] font-semibold'
+                          : 'bg-[#FAF7F2] dark:bg-[#16161D] text-[#2B2830] dark:text-[#DDD8D0] border-[#E2DACB] dark:border-[#2A2935] hover:border-[#B99242] dark:hover:border-[#E5C57B]/60'
+                      }`}
+                    >
+                      <span>{lang === 'UA' ? 'Усі' : lang === 'EN' ? 'All' : 'Все'}</span>
+                      <span className="text-[10.5px] opacity-75 tabular-nums">
+                        {braceletStoneColorCounts.ALL ?? 0}
+                      </span>
+                    </button>
+
+                    {dynamicStoneColors.map((sc) => {
+                      const active = braceletStoneColor === sc.slug;
+                      const count = braceletStoneColorCounts[sc.slug] ?? 0;
+                      return (
+                        <button
+                          key={sc.slug}
+                          type="button"
+                          onClick={() =>
+                            setBraceletStoneColor((prev) =>
+                              prev === sc.slug ? 'ALL' : sc.slug
+                            )
+                          }
+                          className={`inline-flex items-center gap-1.5 min-h-[32px] px-3 rounded-full text-xs border transition-colors ${
+                            active
+                              ? 'bg-[#E5C57B] text-[#14120E] border-[#E5C57B] font-semibold'
+                              : count === 0
+                                ? 'bg-[#FAF7F2]/60 dark:bg-[#14141A]/60 text-[#8A8590] dark:text-[#6E6A75] border-[#EAE3D7] dark:border-[#22222C] hover:border-[#B99242]/50'
+                                : 'bg-[#FAF7F2] dark:bg-[#16161D] text-[#2B2830] dark:text-[#DDD8D0] border-[#E2DACB] dark:border-[#2A2935] hover:border-[#B99242] dark:hover:border-[#E5C57B]/60'
+                          }`}
+                        >
+                          {sc.hex_color && !sc.is_no_stone && (
+                            <span
+                              className="w-2.5 h-2.5 rounded-full border border-black/20 shrink-0"
+                              style={{ backgroundColor: sc.hex_color }}
+                            />
+                          )}
+                          <span>{getStoneColorLabel(sc, lang)}</span>
+                          <span className="text-[10.5px] opacity-75 tabular-nums">
+                            {count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* 2. Bracelet Length Filter */}
+                <div className="space-y-2">
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-[#5D5863] dark:text-[#A9A5AE]">
+                    <Ruler className="w-3.5 h-3.5 text-[#9A7426] dark:text-[#E5C57B]" />
+                    <span>
+                      {lang === 'UA'
+                        ? 'Довжина браслета'
+                        : lang === 'EN'
+                          ? 'Bracelet Length'
+                          : 'Длина браслета'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setBraceletLength('ALL')}
+                      className={`inline-flex items-center gap-1.5 min-h-[32px] px-3 rounded-full text-xs border transition-colors ${
+                        braceletLength === 'ALL'
+                          ? 'bg-[#E5C57B] text-[#14120E] border-[#E5C57B] font-semibold'
+                          : 'bg-[#FAF7F2] dark:bg-[#16161D] text-[#2B2830] dark:text-[#DDD8D0] border-[#E2DACB] dark:border-[#2A2935] hover:border-[#B99242] dark:hover:border-[#E5C57B]/60'
+                      }`}
+                    >
+                      <span>{lang === 'UA' ? 'Усі' : lang === 'EN' ? 'All' : 'Все'}</span>
+                      <span className="text-[10.5px] opacity-75 tabular-nums">
+                        {braceletLengthCounts.ALL ?? 0}
+                      </span>
+                    </button>
+
+                    {braceletLengthOptions.map((lenKey) => {
+                      const active = braceletLength === lenKey;
+                      const count = braceletLengthCounts[lenKey] ?? 0;
+                      const isAdj = lenKey === BRACELET_LENGTH_ADJUSTABLE_KEY;
+                      const label = isAdj
+                        ? lang === 'UA'
+                          ? 'Регульована'
+                          : lang === 'EN'
+                            ? 'Adjustable'
+                            : 'Регулируемая'
+                        : `${lenKey} ${lang === 'EN' ? 'cm' : 'см'}`;
+                      return (
+                        <button
+                          key={lenKey}
+                          type="button"
+                          onClick={() =>
+                            setBraceletLength((prev) => (prev === lenKey ? 'ALL' : lenKey))
+                          }
+                          className={`inline-flex items-center gap-1.5 min-h-[32px] px-3 rounded-full text-xs border transition-colors ${
+                            active
+                              ? 'bg-[#E5C57B] text-[#14120E] border-[#E5C57B] font-semibold'
+                              : count === 0
+                                ? 'bg-[#FAF7F2]/60 dark:bg-[#14141A]/60 text-[#8A8590] dark:text-[#6E6A75] border-[#EAE3D7] dark:border-[#22222C] hover:border-[#B99242]/50'
+                                : 'bg-[#FAF7F2] dark:bg-[#16161D] text-[#2B2830] dark:text-[#DDD8D0] border-[#E2DACB] dark:border-[#2A2935] hover:border-[#B99242] dark:hover:border-[#E5C57B]/60'
+                          }`}
+                        >
+                          <span>{label}</span>
+                          <span className="text-[10.5px] opacity-75 tabular-nums">
+                            {count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {!isBraceletsSelected && filterGroups.length === 0 ? (
+              <p className="text-xs text-[#6B6572] dark:text-[#9C97A2]">
+                {selectedGroup
+                  ? t(lang, 'noFiltersForGroup')
+                  : t(lang, 'selectCategoryForFilters')}
+              </p>
+            ) : filterGroups.length > 0 ? (
+              <div className="space-y-4">
+                {filterGroups.map((group) => {
                 const selectedOpts = facetSelection[group.id] ?? [];
                 return (
                   <div key={group.id} className="space-y-2">
@@ -532,10 +824,11 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
                   </div>
                 );
               })}
-            </div>
-          )}
+              </div>
+            ) : null}
+          </div>
         </div>
-      )}
+      </div>
 
       {/* Horizontal Sort Pills (Matching Android App) */}
       <div className="flex items-center gap-2 overflow-x-auto no-scrollbar -mx-1 px-1">
@@ -649,7 +942,7 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
                     aria-label={productTitle}
                   >
                     <CatalogImage
-                      src={product.photoUrl}
+                      src={product.galleryImages?.[0] || product.photoUrl}
                       alt={productTitle}
                       className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
                     />
@@ -687,37 +980,15 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
                       className={`w-4 h-4 ${isFav ? 'fill-current' : ''}`}
                     />
                   </button>
-
-                  {/* Bottom-left Star Rating */}
-                  <span className="absolute bottom-2 left-2 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#0A0A0D]/80 text-[#E5C57B] text-[10px] font-semibold tabular-nums pointer-events-none">
-                    <Star className="w-2.5 h-2.5 fill-current" />
-                    {product.rating.toFixed(1)}
-                  </span>
-
-                  {/* Subtle AR trigger only when validated transparent layer exists */}
-                  {hasValidAr && (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpenArStudio(product, false);
-                      }}
-                      aria-label={t(lang, 'tryInAr')}
-                      className="absolute bottom-2 right-2 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#0A0A0D]/85 border border-[#D8B979]/50 text-[#E5C57B] text-[10px] font-semibold hover:bg-[#E5C57B] hover:text-[#14120E] transition-colors"
-                    >
-                      <Box className="w-2.5 h-2.5" />
-                      <span>AR</span>
-                    </button>
-                  )}
                 </div>
 
-                {/* Clean 4-line Metadata & Pricing Block */}
-                <button
-                  type="button"
-                  onClick={() => onOpenProduct(product)}
-                  className="pt-2.5 px-1 flex-1 flex flex-col justify-between text-left gap-1.5"
-                >
-                  <div>
+                {/* Clean Metadata, Price + AR, and Stock Block */}
+                <div className="pt-2.5 px-1 flex-1 flex flex-col justify-between gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onOpenProduct(product)}
+                    className="block w-full text-left"
+                  >
                     <p className="text-[11px] text-[#8F6A20] dark:text-[#C6A86B] truncate">
                       {metalLabel}
                       {stoneLabel ? ` • ${stoneLabel}` : ''}
@@ -738,41 +1009,67 @@ export const CatalogScreen: React.FC<CatalogScreenProps> = ({
                         {specLine}
                       </p>
                     )}
-                  </div>
+                  </button>
 
-                  <div className="pt-1 space-y-0.5">
-                    <div className="flex items-baseline gap-1.5 flex-wrap">
-                      <span className="text-[15px] font-semibold text-[#18161B] dark:text-[#F5F2EC] tabular-nums">
-                        {formatUah(product.priceUah)}
-                      </span>
-                      {product.oldPriceUah &&
-                        product.oldPriceUah > product.priceUah && (
-                          <span className="text-[11px] text-[#8B8592] dark:text-[#7D7984] line-through tabular-nums">
-                            {formatUah(product.oldPriceUah)}
-                          </span>
-                        )}
+                  <div className="pt-1 space-y-1.5">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onOpenProduct(product)}
+                        className="flex items-baseline gap-1.5 flex-wrap text-left min-w-0"
+                      >
+                        <span className="text-[15px] font-semibold text-[#18161B] dark:text-[#F5F2EC] tabular-nums whitespace-nowrap">
+                          {formatUah(product.priceUah)}
+                        </span>
+                        {product.oldPriceUah &&
+                          product.oldPriceUah > product.priceUah && (
+                            <span className="text-[11px] text-[#8B8592] dark:text-[#7D7984] line-through tabular-nums whitespace-nowrap">
+                              {formatUah(product.oldPriceUah)}
+                            </span>
+                          )}
+                      </button>
+
+                      {hasValidAr && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenArStudio(product, false);
+                          }}
+                          aria-label={t(lang, 'tryInAr')}
+                          title={t(lang, 'tryInAr')}
+                          className="inline-flex items-center justify-center gap-1 h-[28px] px-2.5 rounded-full bg-[#F6ECD5] dark:bg-[#241E12] border border-[#D8B979] dark:border-[#E5C57B]/55 text-[#7A5915] dark:text-[#F8E3BA] text-[10.5px] font-semibold hover:bg-[#E5C57B] hover:text-[#14120E] active:scale-[0.97] transition-all shrink-0 whitespace-nowrap"
+                        >
+                          <Box className="w-3 h-3 shrink-0" />
+                          <span>AR</span>
+                        </button>
+                      )}
                     </div>
 
-                    <div className="flex items-center justify-between gap-1.5">
-                      <p
-                        className={`text-[11px] tabular-nums ${
+                    <button
+                      type="button"
+                      onClick={() => onOpenProduct(product)}
+                      className="w-full flex items-center justify-between gap-1.5 text-left"
+                    >
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10.5px] font-semibold tabular-nums ${
                           product.inStock
-                            ? 'text-[#167A5B] dark:text-[#66BBA0]'
-                            : 'text-[#B44236] dark:text-[#D99E89]'
+                            ? 'bg-green-100 text-green-800 dark:bg-green-600/90 dark:text-white'
+                            : 'bg-rose-100 text-rose-800 dark:bg-[#3E231D]/90 dark:text-[#FBE0D6]'
                         }`}
                       >
                         {product.inStock
                           ? `${t(lang, 'stockPrefix')} ${product.stockCount} ${t(lang, 'pcsUnit')}`
                           : t(lang, 'outOfStock')}
-                      </p>
+                      </span>
                       {product.variants && product.variants.length > 1 && (
-                        <span className="text-[10px] text-[#6B6572] dark:text-[#A9A5AE] tabular-nums">
+                        <span className="text-[10px] text-[#6B6572] dark:text-[#A9A5AE] tabular-nums shrink-0">
                           {product.variants.length} {t(lang, 'sizesShortUnit')}
                         </span>
                       )}
-                    </div>
+                    </button>
                   </div>
-                </button>
+                </div>
               </article>
             );
           })}

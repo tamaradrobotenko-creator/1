@@ -1,9 +1,11 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
   Camera,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Heart,
   RotateCcw,
@@ -30,6 +32,12 @@ import {
   localizeVariantSize,
   t,
 } from '../lib/i18n';
+import {
+  formatAdjustableLengthBadge,
+  parseVariantAdjustableLength,
+} from '../lib/productSubgroups';
+import { filterProductGalleryImages } from '../lib/supabaseCatalogMapper';
+import { formatCustomerRingSizeLabel } from '../lib/smartStudioCore';
 import { AppLanguage, CatalogProduct } from '../types/jewelry';
 import { CatalogImage } from './CatalogImage';
 import { RingSizeGuideModal } from './RingSizeGuideModal';
@@ -43,6 +51,7 @@ interface ProductDetailScreenProps {
   onToggleFavorite: (productId: string) => void;
   onOpenAr: (product: CatalogProduct) => void;
   onAddToBag: (product: CatalogProduct, size: string) => void;
+  previewMode?: boolean;
 }
 
 export const ProductDetailScreen: React.FC<ProductDetailScreenProps> = ({
@@ -54,11 +63,54 @@ export const ProductDetailScreen: React.FC<ProductDetailScreenProps> = ({
   onToggleFavorite,
   onOpenAr,
   onAddToBag,
+  previewMode = false,
 }) => {
   const [selectedSize, setSelectedSize] = useState<string>(() => {
     const firstInStock = product.variants?.find((v) => v.available_qty > 0);
     return firstInStock?.variant_size ?? product.sizes[0] ?? '';
   });
+
+  // Product gallery photos — strictly EXCLUDING transparent try-on PNGs (`Фото_Примерка` / tryonSpriteUrl)
+  const galleryPhotos = useMemo(() => {
+    const filtered = filterProductGalleryImages({
+      primaryPhotoUrl: product.photoUrl,
+      galleryImages: product.galleryImages,
+      tryOnUrls: [
+        product.tryonSpriteUrl,
+        product.tryonSpriteLeftUrl,
+        product.tryonSpriteRightUrl,
+        product.arContract?.layers?.primary,
+      ],
+    });
+    return filtered.length > 0 ? filtered : [product.photoUrl].filter(Boolean);
+  }, [
+    product.photoUrl,
+    product.galleryImages,
+    product.tryonSpriteUrl,
+    product.tryonSpriteLeftUrl,
+    product.tryonSpriteRightUrl,
+    product.arContract?.layers?.primary,
+  ]);
+  const [activePhotoIndex, setActivePhotoIndex] = useState(0);
+  const safePhotoIndex =
+    galleryPhotos.length > 0
+      ? Math.min(activePhotoIndex, galleryPhotos.length - 1)
+      : 0;
+  const activePhotoSrc = galleryPhotos[safePhotoIndex] || product.photoUrl;
+
+  const goToPrevPhoto = useCallback(() => {
+    setActivePhotoIndex((idx) =>
+      galleryPhotos.length > 1
+        ? (idx - 1 + galleryPhotos.length) % galleryPhotos.length
+        : 0
+    );
+  }, [galleryPhotos.length]);
+
+  const goToNextPhoto = useCallback(() => {
+    setActivePhotoIndex((idx) =>
+      galleryPhotos.length > 1 ? (idx + 1) % galleryPhotos.length : 0
+    );
+  }, [galleryPhotos.length]);
 
   // Состояние аккордеонов подсказки по размеру и блока «Уход и посадка»
   const [sizeGuideOpen, setSizeGuideOpen] = useState(false);
@@ -160,6 +212,7 @@ export const ProductDetailScreen: React.FC<ProductDetailScreenProps> = ({
   useEffect(() => {
     const firstInStock = product.variants?.find((v) => v.available_qty > 0);
     setSelectedSize(firstInStock?.variant_size ?? product.sizes[0] ?? '');
+    setActivePhotoIndex(0);
     closeLightbox();
   }, [product.id, product.sizes, product.variants, closeLightbox]);
 
@@ -169,10 +222,26 @@ export const ProductDetailScreen: React.FC<ProductDetailScreenProps> = ({
       if (e.key === 'Escape') closeLightbox();
       if (e.key === '+' || e.key === '=') applyZoom(zoomRef.current + 0.5);
       if (e.key === '-') applyZoom(zoomRef.current - 0.5);
+      if (e.key === 'ArrowLeft' && galleryPhotos.length > 1) {
+        resetLightboxZoom();
+        goToPrevPhoto();
+      }
+      if (e.key === 'ArrowRight' && galleryPhotos.length > 1) {
+        resetLightboxZoom();
+        goToNextPhoto();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [lightboxOpen, closeLightbox, applyZoom]);
+  }, [
+    lightboxOpen,
+    closeLightbox,
+    applyZoom,
+    resetLightboxZoom,
+    goToPrevPhoto,
+    goToNextPhoto,
+    galleryPhotos.length,
+  ]);
 
   const handleLightboxPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -316,70 +385,156 @@ export const ProductDetailScreen: React.FC<ProductDetailScreenProps> = ({
 
   return (
     <div className="space-y-5 pb-8">
-      <button
-        type="button"
-        onClick={onBack}
-        className="inline-flex items-center gap-2 min-h-[38px] px-4 rounded-full bg-[#FFFFFF] dark:bg-[#2B2734] border border-[#DDD4C4] dark:border-[#393444] text-xs font-medium text-[#18161B] dark:text-[#F6F1E9] hover:border-[#B99242] dark:hover:border-[#D9B77A] transition-colors"
-      >
-        <ArrowLeft className="w-4 h-4" />
-        <span>{t(lang, 'back')}</span>
-      </button>
+      {!previewMode && (
+        <button
+          type="button"
+          onClick={onBack}
+          className="inline-flex items-center gap-2 min-h-[38px] px-4 rounded-full bg-[#FFFFFF] dark:bg-[#2B2734] border border-[#DDD4C4] dark:border-[#393444] text-xs font-medium text-[#18161B] dark:text-[#F6F1E9] hover:border-[#B99242] dark:hover:border-[#D9B77A] transition-colors"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          <span>{t(lang, 'back')}</span>
+        </button>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Product Photo (strictly photoUrl, never layers.primary) */}
-        <div
-          role="button"
-          tabIndex={0}
-          onClick={() => setLightboxOpen(true)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              setLightboxOpen(true);
-            }
-          }}
-          aria-label={lang === 'UA' ? 'Збільшити фото товару' : 'Увеличить фото товара'}
-          className="lg:col-span-6 rounded-[32px] bg-[#F3EFE7] dark:bg-[#16141B] border border-[#E5DDD0] dark:border-[#393444] overflow-hidden relative aspect-square cursor-zoom-in group"
-        >
-          <CatalogImage
-            src={product.photoUrl}
-            alt={localizedProductName}
-            className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-          />
+        {/* Product Photo Gallery / Carousel (strictly excluding transparent try-on PNGs) */}
+        <div className="lg:col-span-6 space-y-3">
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={() => setLightboxOpen(true)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setLightboxOpen(true);
+              }
+            }}
+            aria-label={lang === 'UA' ? 'Збільшити фото товару' : 'Увеличить фото товара'}
+            className="rounded-[32px] bg-[#F3EFE7] dark:bg-[#16141B] border border-[#E5DDD0] dark:border-[#393444] overflow-hidden relative aspect-square cursor-zoom-in group"
+          >
+            <CatalogImage
+              src={activePhotoSrc}
+              alt={localizedProductName}
+              className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+            />
 
-          <div className="absolute top-4 left-4 flex flex-wrap gap-1.5 pointer-events-none">
-            {product.newArrival && (
-              <span className="px-3 py-1 rounded-full bg-[#17362E]/90 text-[#C5F4E6] text-xs font-semibold">
-                {t(lang, 'newArrival')}
-              </span>
-            )}
-            {product.bestseller && (
-              <span className="px-3 py-1 rounded-full bg-[#3D3018]/90 text-[#F8E3BA] text-xs font-semibold">
-                {t(lang, 'bestseller')}
-              </span>
-            )}
-            <span
-              className={`px-3 py-1 rounded-full text-xs font-semibold ${
-                isAvailableToBuy
-                  ? 'bg-[#2B2734]/90 text-[#F6F1E9]'
-                  : 'bg-[#3E2922]/90 text-[#F2B8B5]'
-              }`}
+            {/* Subtle Store Logo Watermark (corner placement so jewelry stays unobstructed) */}
+            <div
+              aria-hidden="true"
+              className="pointer-events-none select-none absolute bottom-3.5 left-3.5 z-10 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/35 backdrop-blur-[3px] border border-[#E5C57B]/25 opacity-70"
             >
-              {isAvailableToBuy ? t(lang, 'inStock') : t(lang, 'outOfStock')}
-            </span>
+              <img
+                src="/icon.svg"
+                alt=""
+                className="w-4 h-4 rounded-full object-contain"
+              />
+              <span className="font-serif text-[11px] font-semibold tracking-wider text-[#F5DFB0]">
+                LoveLook
+              </span>
+            </div>
+
+            <div className="absolute top-4 left-4 flex flex-wrap gap-1.5 pointer-events-none z-10">
+              {product.newArrival && (
+                <span className="px-3 py-1 rounded-full bg-[#17362E]/90 text-[#C5F4E6] text-xs font-semibold">
+                  {t(lang, 'newArrival')}
+                </span>
+              )}
+              {product.bestseller && (
+                <span className="px-3 py-1 rounded-full bg-[#3D3018]/90 text-[#F8E3BA] text-xs font-semibold">
+                  {t(lang, 'bestseller')}
+                </span>
+              )}
+              {previewMode && !isAvailableToBuy ? (
+                <span className="px-3 py-1 rounded-full text-xs font-semibold shadow-sm bg-black/65 text-[#F8E3BA] border border-[#E5C158]/35">
+                  {lang === 'UA' ? 'Попередній перегляд' : 'Предпросмотр'}
+                </span>
+              ) : (
+                <span
+                  className={`px-3 py-1 rounded-full text-xs font-semibold shadow-sm ${
+                    isAvailableToBuy
+                      ? 'bg-green-600 text-white'
+                      : 'bg-[#3E2922]/90 text-[#F2B8B5]'
+                  }`}
+                >
+                  {isAvailableToBuy ? t(lang, 'inStock') : t(lang, 'outOfStock')}
+                </span>
+              )}
+            </div>
+
+            {/* Carousel Controls & Photo Counter when multiple gallery photos exist */}
+            {galleryPhotos.length > 1 && (
+              <>
+                <span className="pointer-events-none absolute top-4 right-4 z-10 px-2.5 py-1 rounded-full bg-black/55 backdrop-blur-md text-[11px] font-medium text-[#F6F1E9] tabular-nums">
+                  {safePhotoIndex + 1} / {galleryPhotos.length}
+                </span>
+
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    goToPrevPhoto();
+                  }}
+                  aria-label={lang === 'UA' ? 'Попереднє фото' : 'Предыдущее фото'}
+                  className="absolute left-3 top-1/2 -translate-y-1/2 z-10 w-9 h-9 rounded-full bg-black/50 backdrop-blur-md border border-white/15 flex items-center justify-center text-[#F6F1E9] hover:border-[#D9B77A] hover:text-[#D9B77A] transition-colors"
+                >
+                  <ChevronLeft className="w-5 h-5" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    goToNextPhoto();
+                  }}
+                  aria-label={lang === 'UA' ? 'Наступне фото' : 'Следующее фото'}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 z-10 w-9 h-9 rounded-full bg-black/50 backdrop-blur-md border border-white/15 flex items-center justify-center text-[#F6F1E9] hover:border-[#D9B77A] hover:text-[#D9B77A] transition-colors"
+                >
+                  <ChevronRight className="w-5 h-5" />
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setLightboxOpen(true);
+              }}
+              aria-label={lang === 'UA' ? 'Збільшити фото' : 'Увеличить фото'}
+              className="absolute bottom-3.5 right-3.5 z-10 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black/62 backdrop-blur-md border border-white/15 text-[#F6F1E9] text-xs font-medium hover:border-[#D9B77A] hover:text-[#D9B77A] transition-colors"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+              <span>{lang === 'UA' ? 'Збільшити' : 'Увеличить'}</span>
+            </button>
           </div>
 
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              setLightboxOpen(true);
-            }}
-            aria-label={lang === 'UA' ? 'Збільшити фото' : 'Увеличить фото'}
-            className="absolute bottom-4 right-4 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black/62 backdrop-blur-md border border-white/15 text-[#F6F1E9] text-xs font-medium hover:border-[#D9B77A] hover:text-[#D9B77A] transition-colors"
-          >
-            <ZoomIn className="w-3.5 h-3.5" />
-            <span>{lang === 'UA' ? 'Збільшити' : 'Увеличить'}</span>
-          </button>
+          {/* Thumbnail Strip for Multi-Photo Gallery */}
+          {galleryPhotos.length > 1 && (
+            <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
+              {galleryPhotos.map((imgUrl, idx) => {
+                const isActive = idx === safePhotoIndex;
+                return (
+                  <button
+                    key={`${imgUrl}_${idx}`}
+                    type="button"
+                    onClick={() => setActivePhotoIndex(idx)}
+                    aria-label={`${localizedProductName} — ${idx + 1}`}
+                    className={`relative w-16 h-16 sm:w-20 sm:h-20 rounded-2xl overflow-hidden shrink-0 border-2 transition-all ${
+                      isActive
+                        ? 'border-[#C9A353] dark:border-[#D9B77A] ring-2 ring-[#D9B77A]/30'
+                        : 'border-[#E5DDD0] dark:border-[#393444] opacity-75 hover:opacity-100'
+                    }`}
+                  >
+                    <CatalogImage
+                      src={imgUrl}
+                      alt={`${localizedProductName} ${idx + 1}`}
+                      className="w-full h-full object-cover"
+                    />
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Contiguous Details & Purchase Module (NO metal switcher!) */}
@@ -387,10 +542,12 @@ export const ProductDetailScreen: React.FC<ProductDetailScreenProps> = ({
           <div>
             <div className="flex items-center justify-between gap-3 text-xs text-[#6B6572] dark:text-[#B5AEB8]">
               <span>{localizedCollection}</span>
-              <span className="inline-flex items-center gap-1 text-[#8F6A20] dark:text-[#D9B77A] tabular-nums">
-                <Star className="w-3.5 h-3.5 fill-current" />
-                {product.rating.toFixed(1)} ({product.reviewsCount})
-              </span>
+              {(!previewMode || product.rating > 0 || product.reviewsCount > 0) && (
+                <span className="inline-flex items-center gap-1 text-[#8F6A20] dark:text-[#D9B77A] tabular-nums">
+                  <Star className="w-3.5 h-3.5 fill-current" />
+                  {product.rating.toFixed(1)} ({product.reviewsCount})
+                </span>
+              )}
             </div>
 
             <h1 className="font-serif text-2xl sm:text-3xl font-semibold text-[#18161B] dark:text-[#F6F1E9] mt-2 leading-tight">
@@ -399,7 +556,13 @@ export const ProductDetailScreen: React.FC<ProductDetailScreenProps> = ({
 
             <div className="mt-3 flex items-baseline gap-3">
               <span className="font-serif text-2xl sm:text-3xl font-semibold text-[#8F6A20] dark:text-[#D9B77A] tabular-nums">
-                {formatUah(displayedPriceUah)}
+                {previewMode && displayedPriceUah <= 0
+                  ? lang === 'UA'
+                    ? 'Ціна не вказана'
+                    : lang === 'EN'
+                      ? 'Price not set'
+                      : 'Цена не указана'
+                  : formatUah(displayedPriceUah)}
               </span>
               {product.oldPriceUah && product.oldPriceUah > displayedPriceUah && (
                 <span className="text-sm text-[#78737E] dark:text-[#B5AEB8] line-through tabular-nums">
@@ -451,31 +614,96 @@ export const ProductDetailScreen: React.FC<ProductDetailScreenProps> = ({
                 {formatProductStone(product, lang, true)}
               </dd>
             </div>
-            {(product.widthMm > 0 || product.heightMm > 0) && (
+            {(lang === 'UA' ? product.constructionTypeUa : product.constructionTypeRu) && (
               <div>
                 <dt className="text-[#6B6572] dark:text-[#B5AEB8]">
-                  {getProductDimensionsLabel(product, lang)}
+                  {lang === 'UA' ? 'Конструкція' : lang === 'EN' ? 'Construction' : 'Конструкция'}
                 </dt>
-                <dd className="text-[#18161B] dark:text-[#F6F1E9] font-medium mt-0.5 tabular-nums">
-                  {formatProductDimensions(product, lang, false)}
+                <dd className="text-[#18161B] dark:text-[#F6F1E9] font-medium mt-0.5">
+                  {lang === 'UA' ? product.constructionTypeUa : product.constructionTypeRu}
                 </dd>
               </div>
             )}
-            {product.weightGrams > 0 && (
+            {(lang === 'UA' ? product.fasteningTypeUa : product.fasteningTypeRu) && (
               <div>
-                <dt className="text-[#6B6572] dark:text-[#B5AEB8]">{t(lang, 'weight')}</dt>
-                <dd className="text-[#18161B] dark:text-[#F6F1E9] font-medium mt-0.5 tabular-nums">
-                  {product.weightGrams} {lang === 'EN' ? 'g' : 'г'}
+                <dt className="text-[#6B6572] dark:text-[#B5AEB8]">
+                  {lang === 'UA' ? 'Фіксація' : lang === 'EN' ? 'Fastening' : 'Фиксация'}
+                </dt>
+                <dd className="text-[#18161B] dark:text-[#F6F1E9] font-medium mt-0.5">
+                  {lang === 'UA' ? product.fasteningTypeUa : product.fasteningTypeRu}
                 </dd>
               </div>
             )}
-            {product.lengthCm > 0 && (
+            {product.claspType && (
               <div>
-                <dt className="text-[#6B6572] dark:text-[#B5AEB8]">{t(lang, 'length')}</dt>
-                <dd className="text-[#18161B] dark:text-[#F6F1E9] font-medium mt-0.5 tabular-nums">
-                  {product.lengthCm} {lang === 'EN' ? 'cm' : 'см'}
+                <dt className="text-[#6B6572] dark:text-[#B5AEB8]">
+                  {lang === 'UA' ? 'Замок' : lang === 'EN' ? 'Clasp' : 'Замок'}
+                </dt>
+                <dd className="text-[#18161B] dark:text-[#F6F1E9] font-medium mt-0.5">
+                  {product.claspType}
                 </dd>
               </div>
+            )}
+            {(product.category === 'BRACELETS' || product.category === 'CHAINS') ? (
+              <>
+                {product.lengthCm > 0 && (
+                  <div>
+                    <dt className="text-[#6B6572] dark:text-[#B5AEB8]">
+                      {lang === 'UA' ? 'Довжина' : lang === 'EN' ? 'Length' : 'Длина'}
+                    </dt>
+                    <dd className="text-[#18161B] dark:text-[#F6F1E9] font-medium mt-0.5 tabular-nums">
+                      {product.lengthCm} {lang === 'EN' ? 'cm' : 'см'}
+                    </dd>
+                  </div>
+                )}
+                {product.widthMm > 0 && (
+                  <div>
+                    <dt className="text-[#6B6572] dark:text-[#B5AEB8]">
+                      {lang === 'EN' ? 'Width' : 'Ширина'}
+                    </dt>
+                    <dd className="text-[#18161B] dark:text-[#F6F1E9] font-medium mt-0.5 tabular-nums">
+                      {product.widthMm} {lang === 'EN' ? 'mm' : 'мм'}
+                    </dd>
+                  </div>
+                )}
+                {product.weightGrams > 0 && (
+                  <div>
+                    <dt className="text-[#6B6572] dark:text-[#B5AEB8]">{t(lang, 'weight')}</dt>
+                    <dd className="text-[#18161B] dark:text-[#F6F1E9] font-medium mt-0.5 tabular-nums">
+                      {product.weightGrams} {lang === 'EN' ? 'g' : 'г'}
+                    </dd>
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
+                {(product.widthMm > 0 || product.heightMm > 0) && (
+                  <div>
+                    <dt className="text-[#6B6572] dark:text-[#B5AEB8]">
+                      {getProductDimensionsLabel(product, lang)}
+                    </dt>
+                    <dd className="text-[#18161B] dark:text-[#F6F1E9] font-medium mt-0.5 tabular-nums">
+                      {formatProductDimensions(product, lang, false)}
+                    </dd>
+                  </div>
+                )}
+                {product.weightGrams > 0 && (
+                  <div>
+                    <dt className="text-[#6B6572] dark:text-[#B5AEB8]">{t(lang, 'weight')}</dt>
+                    <dd className="text-[#18161B] dark:text-[#F6F1E9] font-medium mt-0.5 tabular-nums">
+                      {product.weightGrams} {lang === 'EN' ? 'g' : 'г'}
+                    </dd>
+                  </div>
+                )}
+                {product.lengthCm > 0 && (
+                  <div>
+                    <dt className="text-[#6B6572] dark:text-[#B5AEB8]">{t(lang, 'length')}</dt>
+                    <dd className="text-[#18161B] dark:text-[#F6F1E9] font-medium mt-0.5 tabular-nums">
+                      {product.lengthCm} {lang === 'EN' ? 'cm' : 'см'}
+                    </dd>
+                  </div>
+                )}
+              </>
             )}
             <div>
               <dt className="text-[#6B6572] dark:text-[#B5AEB8]">{t(lang, 'stockCount')}</dt>
@@ -568,12 +796,35 @@ export const ProductDetailScreen: React.FC<ProductDetailScreenProps> = ({
                             : 'bg-[#FAF7F2] dark:bg-[#2B2734] text-[#18161B] dark:text-[#F6F1E9] border-[#DDD4C4] dark:border-[#393444] hover:border-[#B99242] dark:hover:border-[#D9B77A]/60'
                       }`}
                     >
-                      {localizeVariantSize(sz, lang)}
+                      {product.category === 'RINGS'
+                        ? formatCustomerRingSizeLabel(sz, lang)
+                        : localizeVariantSize(sz, lang)}
                     </button>
                   );
                 })}
               </div>
             )}
+
+            {/* Регулируемая длина / удлинитель (для цепочек и браслетов) */}
+            {(() => {
+              const activeVar = product.variants?.find(
+                (v) => v.variant_size === selectedSize
+              );
+              const parsedAdj = parseVariantAdjustableLength(
+                selectedSize,
+                activeVar?.length_mode,
+                activeVar?.base_length_cm,
+                activeVar?.extender_cm
+              );
+              const adjBadge = formatAdjustableLengthBadge(parsedAdj, lang);
+              if (!adjBadge) return null;
+              return (
+                <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#F6ECD5] dark:bg-[#2F2616] border border-[#DFC68E] dark:border-[#D9B77A]/40 text-[11.5px] font-medium text-[#6B4E14] dark:text-[#F6DC9D]">
+                  <Ruler className="w-3.5 h-3.5 shrink-0" />
+                  <span>{adjBadge}</span>
+                </div>
+              );
+            })()}
 
             {/* Всегда видимая компактная подсказка по размеру/длине и предупреждение о посадке */}
             {(() => {
@@ -644,28 +895,33 @@ export const ProductDetailScreen: React.FC<ProductDetailScreenProps> = ({
                     {tipBody}
                   </p>
 
-                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                    {product.category === 'RINGS' && (
-                      <button
-                        type="button"
-                        onClick={() => setRingSizeModalOpen(true)}
-                        className="inline-flex items-center gap-1 min-h-[30px] px-3 rounded-full bg-[#F3E5C2] dark:bg-[#3D3018] border border-[#C9A353] dark:border-[#D9B77A]/50 text-[11px] font-medium text-[#6E4F12] dark:text-[#F8E3BA] hover:border-[#8F6A20] dark:hover:border-[#D9B77A] transition-colors"
-                      >
-                        <Ruler className="w-3 h-3 text-[#8F6A20] dark:text-[#D9B77A]" />
-                        <span>{t(lang, 'fitTipRingCta')}</span>
-                      </button>
-                    )}
-                    {hasValidAr && (
-                      <button
-                        type="button"
-                        onClick={() => onOpenAr(product)}
-                        className="inline-flex items-center gap-1 min-h-[30px] px-3 rounded-full bg-[#FFFFFF] dark:bg-[#16141B] border border-[#D4B87A] dark:border-[#D9B77A]/40 text-[11px] font-medium text-[#18161B] dark:text-[#F6F1E9] hover:border-[#8F6A20] dark:hover:border-[#D9B77A] transition-colors"
-                      >
-                        <Camera className="w-3 h-3 text-[#8F6A20] dark:text-[#D9B77A]" />
-                        <span>{t(lang, 'fitTipArCta')}</span>
-                      </button>
-                    )}
-                  </div>
+                  {(product.category === 'RINGS' || hasValidAr) && (
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      {product.category === 'RINGS' && (
+                        <button
+                          type="button"
+                          onClick={() => setRingSizeModalOpen(true)}
+                          className="inline-flex items-center gap-1 min-h-[30px] px-3 rounded-full bg-[#F3E5C2] dark:bg-[#3D3018] border border-[#C9A353] dark:border-[#D9B77A]/50 text-[11px] font-medium text-[#6E4F12] dark:text-[#F8E3BA] hover:border-[#8F6A20] dark:hover:border-[#D9B77A] transition-colors"
+                        >
+                          <Ruler className="w-3 h-3 text-[#8F6A20] dark:text-[#D9B77A]" />
+                          <span>{t(lang, 'fitTipRingCta')}</span>
+                        </button>
+                      )}
+                      {hasValidAr && (
+                        <button
+                          type="button"
+                          disabled={previewMode}
+                          onClick={() => {
+                            if (!previewMode) onOpenAr(product);
+                          }}
+                          className="inline-flex items-center gap-1 min-h-[30px] px-3 rounded-full bg-[#FFFFFF] dark:bg-[#16141B] border border-[#D4B87A] dark:border-[#D9B77A]/40 text-[11px] font-medium text-[#18161B] dark:text-[#F6F1E9] hover:border-[#8F6A20] dark:hover:border-[#D9B77A] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                        >
+                          <Camera className="w-3 h-3 text-[#8F6A20] dark:text-[#D9B77A]" />
+                          <span>{t(lang, 'fitTipArCta')}</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })()}
@@ -795,8 +1051,12 @@ export const ProductDetailScreen: React.FC<ProductDetailScreenProps> = ({
                           ? `Висота прикраси — ${product.heightMm} мм${product.weightGrams > 0 ? `, вага — ${product.weightGrams} г` : ''}. Збалансована застібка комфортно тримається протягом усього дня.`
                           : `Высота изделия — ${product.heightMm} мм${product.weightGrams > 0 ? `, вес — ${product.weightGrams} г` : ''}. Сбалансированная застёжка комфортно сидит и не оттягивает мочку.`
                         : lang === 'UA'
-                          ? 'Легка вага та надійна застібка забезпечують комфортну посадку на кожен день. Спробуйте онлайн-примірку, щоб оцінити масштаб у кадрі.'
-                          : 'Лёгкий вес и надёжная застёжка обеспечивают комфортную посадку на каждый день. Попробуйте AR-примерку, чтобы оценить масштаб в кадре.'}
+                          ? hasValidAr
+                            ? 'Легка вага та надійна застібка забезпечують комфортну посадку на кожен день. Спробуйте онлайн-примірку, щоб оцінити масштаб у кадрі.'
+                            : 'Легка вага та надійна застібка забезпечують комфортну посадку на кожен день.'
+                          : hasValidAr
+                            ? 'Лёгкий вес и надёжная застёжка обеспечивают комфортную посадку на каждый день. Попробуйте AR-примерку, чтобы оценить масштаб в кадре.'
+                            : 'Лёгкий вес и надёжная застёжка обеспечивают комфортную посадку на каждый день.'}
                     </p>
                   </>
                 )}
@@ -809,9 +1069,11 @@ export const ProductDetailScreen: React.FC<ProductDetailScreenProps> = ({
             <div className="flex items-center gap-2.5">
               <button
                 type="button"
-                disabled={!isAvailableToBuy}
-                onClick={() => onAddToBag(product, selectedSize)}
-                className="flex-1 inline-flex items-center justify-center gap-2 min-h-[48px] px-5 rounded-full bg-[#D9B77A] text-[#1F1708] text-sm font-semibold hover:bg-[#E4C78F] disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                disabled={!isAvailableToBuy || previewMode}
+                onClick={() => {
+                  if (!previewMode) onAddToBag(product, selectedSize);
+                }}
+                className="flex-1 inline-flex items-center justify-center gap-2 min-h-[48px] px-5 rounded-full bg-[#D9B77A] text-[#1F1708] text-sm font-semibold hover:bg-[#E4C78F] disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
               >
                 <ShoppingBag className="w-4 h-4" />
                 <span>
@@ -823,9 +1085,12 @@ export const ProductDetailScreen: React.FC<ProductDetailScreenProps> = ({
 
               <button
                 type="button"
-                onClick={() => onToggleFavorite(product.id)}
+                disabled={previewMode}
+                onClick={() => {
+                  if (!previewMode) onToggleFavorite(product.id);
+                }}
                 aria-label={t(lang, 'navFavorites')}
-                className={`min-h-[48px] min-w-[48px] flex items-center justify-center rounded-full border transition-colors ${
+                className={`min-h-[48px] min-w-[48px] flex items-center justify-center rounded-full border disabled:opacity-45 disabled:cursor-not-allowed transition-colors ${
                   isFavorite
                     ? 'bg-[#FCECE9] dark:bg-[#3E2922] border-[#E0A194] dark:border-[#D99E89] text-[#C54B3B] dark:text-[#FBE0D6]'
                     : 'bg-[#FAF7F2] dark:bg-[#2B2734] border-[#DDD4C4] dark:border-[#393444] text-[#18161B] dark:text-[#F6F1E9] hover:border-[#B99242] dark:hover:border-[#D9B77A]'
@@ -841,12 +1106,23 @@ export const ProductDetailScreen: React.FC<ProductDetailScreenProps> = ({
             {hasValidAr && (
               <button
                 type="button"
-                onClick={() => onOpenAr(product)}
-                className="w-full inline-flex items-center justify-center gap-2 min-h-[46px] px-5 rounded-full bg-[#FAF7F2] dark:bg-[#2B2734] border border-[#C9A353] dark:border-[#D9B77A]/70 text-[#7A5915] dark:text-[#F8E3BA] text-sm font-semibold hover:bg-[#F3E7CC] dark:hover:bg-[#3D3018] transition-colors"
+                disabled={previewMode}
+                onClick={() => {
+                  if (!previewMode) onOpenAr(product);
+                }}
+                className="w-full inline-flex items-center justify-center gap-2 min-h-[46px] px-5 rounded-full bg-[#FAF7F2] dark:bg-[#2B2734] border border-[#C9A353] dark:border-[#D9B77A]/70 text-[#7A5915] dark:text-[#F8E3BA] text-sm font-semibold hover:bg-[#F3E7CC] dark:hover:bg-[#3D3018] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
               >
                 <Camera className="w-4 h-4 text-[#8F6A20] dark:text-[#D9B77A]" />
                 <span>{t(lang, 'tryInAr')}</span>
               </button>
+            )}
+
+            {previewMode && (
+              <p className="text-[11px] text-center text-[#78716C] dark:text-[#A39EA8] leading-snug">
+                {lang === 'UA'
+                  ? 'Режим попереднього перегляду — дії кошика, обраного та примірки вимкнено.'
+                  : 'Режим предпросмотра — действия корзины, избранного и примерки отключены.'}
+              </p>
             )}
           </div>
 
@@ -954,16 +1230,58 @@ export const ProductDetailScreen: React.FC<ProductDetailScreenProps> = ({
                 transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
                 transformOrigin: '50% 50%',
               }}
-              className={`max-w-full max-h-full flex items-center justify-center will-change-transform ${
+              className={`relative max-w-full max-h-full flex items-center justify-center will-change-transform ${
                 isGesturing ? '' : 'transition-transform duration-150 ease-out'
               }`}
             >
               <CatalogImage
-                src={product.photoUrl}
+                src={activePhotoSrc}
                 alt={product.name}
                 className="max-w-[92vw] max-h-[78dvh] w-auto h-auto object-contain rounded-2xl pointer-events-none"
               />
+              <div
+                aria-hidden="true"
+                className="pointer-events-none select-none absolute bottom-3 left-3 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/40 backdrop-blur-[3px] border border-[#E5C57B]/25 opacity-65"
+              >
+                <img
+                  src="/icon.svg"
+                  alt=""
+                  className="w-4 h-4 rounded-full object-contain"
+                />
+                <span className="font-serif text-[11px] font-semibold tracking-wider text-[#F5DFB0]">
+                  LoveLook
+                </span>
+              </div>
             </div>
+
+            {galleryPhotos.length > 1 && (
+              <>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    resetLightboxZoom();
+                    goToPrevPhoto();
+                  }}
+                  aria-label={lang === 'UA' ? 'Попереднє фото' : 'Предыдущее фото'}
+                  className="absolute left-3 top-1/2 -translate-y-1/2 z-10 w-10 h-10 rounded-full bg-black/60 border border-white/20 flex items-center justify-center text-[#F6F1E9] hover:border-[#D9B77A] hover:text-[#D9B77A] transition-colors"
+                >
+                  <ChevronLeft className="w-5 h-5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    resetLightboxZoom();
+                    goToNextPhoto();
+                  }}
+                  aria-label={lang === 'UA' ? 'Наступне фото' : 'Следующее фото'}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 z-10 w-10 h-10 rounded-full bg-black/60 border border-white/20 flex items-center justify-center text-[#F6F1E9] hover:border-[#D9B77A] hover:text-[#D9B77A] transition-colors"
+                >
+                  <ChevronRight className="w-5 h-5" />
+                </button>
+              </>
+            )}
           </div>
 
           {/* Bottom Zoom Controls */}
@@ -1020,6 +1338,7 @@ export const ProductDetailScreen: React.FC<ProductDetailScreenProps> = ({
           availableSizes={product.sizes}
           selectedSize={selectedSize}
           onSelectSize={(sz) => setSelectedSize(sz)}
+          sizingStandard={product.ringSizingStandard}
         />
       )}
     </div>

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Calculator, Check, Info, Ruler, X } from 'lucide-react';
+import { RING_SUPPLIER_TABLE, RingSizingStandard } from '../lib/smartStudioCore';
 import { AppLanguage } from '../types/jewelry';
 
 interface RingSizeRow {
@@ -22,6 +23,12 @@ const RING_SIZE_CHART: RingSizeRow[] = [
   { size: '20.5', diameterMm: 20.5, circumferenceMm: 64.4 },
 ];
 
+const SUPPLIER_RING_SIZE_CHART: RingSizeRow[] = RING_SUPPLIER_TABLE.map((r) => ({
+  size: r.sizeLabel,
+  diameterMm: r.diameterMm,
+  circumferenceMm: r.circumferenceMm,
+}));
+
 type ActiveInputSource = 'circumference' | 'diameter';
 
 interface RingSizeGuideModalProps {
@@ -32,6 +39,8 @@ interface RingSizeGuideModalProps {
   availableSizes?: string[];
   selectedSize?: string;
   onSelectSize?: (size: string) => void;
+  /** Configurable sizing standard (default: standard_diameter so existing products are untouched) */
+  sizingStandard?: RingSizingStandard;
 }
 
 function normalizeSizeToken(raw: string): string {
@@ -42,10 +51,10 @@ function normalizeSizeToken(raw: string): string {
   return Number.isInteger(num) ? String(num) : num.toFixed(1);
 }
 
-function findNearestChartRow(targetDiamMm: number): RingSizeRow {
-  let best = RING_SIZE_CHART[0];
+function findNearestChartRow(targetDiamMm: number, chart: RingSizeRow[]): RingSizeRow {
+  let best = chart[0];
   let bestDiff = Infinity;
-  for (const row of RING_SIZE_CHART) {
+  for (const row of chart) {
     const diff = Math.abs(row.diameterMm - targetDiamMm);
     if (diff < bestDiff) {
       bestDiff = diff;
@@ -62,7 +71,10 @@ export const RingSizeGuideModal: React.FC<RingSizeGuideModalProps> = ({
   availableSizes = [],
   selectedSize,
   onSelectSize,
+  sizingStandard = 'standard_diameter',
 }) => {
+  const activeChart =
+    sizingStandard === 'supplier_table' ? SUPPLIER_RING_SIZE_CHART : RING_SIZE_CHART;
   const [circumferenceInput, setCircumferenceInput] = useState<string>('');
   const [diameterInput, setDiameterInput] = useState<string>('');
   const [activeSource, setActiveSource] =
@@ -117,7 +129,7 @@ export const RingSizeGuideModal: React.FC<RingSizeGuideModalProps> = ({
       const baseDiam = circVal / 3.14;
       const adjustedDiam = baseDiam + (isWideBand ? 0.5 : 0);
       return {
-        row: findNearestChartRow(adjustedDiam),
+        row: findNearestChartRow(adjustedDiam, activeChart),
         source: 'circumference',
         rawMm: circVal,
         baseDiameterMm: baseDiam,
@@ -129,7 +141,7 @@ export const RingSizeGuideModal: React.FC<RingSizeGuideModalProps> = ({
       if (diamVal < 14 || diamVal > 22.5) return null;
       const adjustedDiam = diamVal + (isWideBand ? 0.5 : 0);
       return {
-        row: findNearestChartRow(adjustedDiam),
+        row: findNearestChartRow(adjustedDiam, activeChart),
         source: 'diameter',
         rawMm: diamVal,
         baseDiameterMm: diamVal,
@@ -138,7 +150,7 @@ export const RingSizeGuideModal: React.FC<RingSizeGuideModalProps> = ({
     }
 
     return null;
-  }, [circumferenceInput, diameterInput, activeSource, isWideBand]);
+  }, [circumferenceInput, diameterInput, activeSource, isWideBand, activeChart]);
 
   if (!open) return null;
 
@@ -541,8 +553,17 @@ export const RingSizeGuideModal: React.FC<RingSizeGuideModalProps> = ({
             </div>
           </div>
 
-          {/* Size Reference Table (15.5 .. 20.5) */}
+          {/* Size Reference Table */}
           <div className="rounded-2xl bg-[#FAF7F2] dark:bg-[#111017] border border-[#E5DDD0] dark:border-white/10 overflow-hidden">
+            {sizingStandard === 'supplier_table' && (
+              <div className="px-3.5 py-1.5 bg-[#F6ECD5]/70 dark:bg-[#E5C57B]/10 border-b border-[#E5DDD0] dark:border-white/10 text-[10.5px] font-medium text-[#7A5915] dark:text-[#F5DFB0]">
+                {isUa
+                  ? 'Таблиця відповідності постачальника (розмір ↔ внутрішній діаметр та обхват)'
+                  : isEn
+                    ? 'Supplier ring sizing chart (size ↔ inner diameter & circumference)'
+                    : 'Таблица соответствия поставщика (размер ↔ внутренний диаметр и обхват)'}
+              </div>
+            )}
             <div className="grid grid-cols-3 gap-2 px-3.5 py-2 border-b border-[#E5DDD0] dark:border-white/10 text-[11px] font-semibold text-[#8F6A20] dark:text-[#E5C57B]">
               <span>{isUa ? 'Розмір' : isEn ? 'Size' : 'Размер'}</span>
               <span className="text-center">
@@ -554,7 +575,7 @@ export const RingSizeGuideModal: React.FC<RingSizeGuideModalProps> = ({
             </div>
 
             <div className="divide-y divide-[#EAE3D7] dark:divide-white/[0.06] text-xs tabular-nums">
-              {RING_SIZE_CHART.map((row) => {
+              {activeChart.map((row) => {
                 const isRecommended = recommendedRow?.size === row.size;
                 const matchedProductSize = availableMap.get(row.size);
                 const isSelected = normalizedSelected === row.size;

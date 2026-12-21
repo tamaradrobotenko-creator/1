@@ -114,6 +114,9 @@ export interface ProductVariant {
   variant_sku?: string | null;
   retail_price: number;
   available_qty: number;
+  length_mode?: 'fixed' | 'adjustable' | null;
+  base_length_cm?: number | null;
+  extender_cm?: number | null;
 }
 
 export interface CatalogProduct {
@@ -123,11 +126,17 @@ export interface CatalogProduct {
   nameUa?: string;
   collection: string;
   category: ProductCategory;
+  rawCategory?: string;
+  subgroupSlug?: string;
+  subgroupNameUa?: string;
+  subgroupNameRu?: string;
+  claspType?: string;
   priceUah: number;
   oldPriceUah?: number;
   defaultMetal: MetalType;
   availableMetals: string[];
   gemstone: GemstoneType;
+  stoneColors?: string[];
   weightGrams: number;
   sizes: string[];
   lengthCm: number;
@@ -143,6 +152,7 @@ export interface CatalogProduct {
   inStock: boolean;
   stockCount: number;
   photoUrl: string;
+  galleryImages?: string[];
   rating: number;
   reviewsCount: number;
   groupIds: string[];
@@ -166,6 +176,25 @@ export interface CatalogProduct {
   baseAngleDeg?: number;
   variants?: ProductVariant[];
   source?: 'supabase' | 'firestore' | 'test';
+  publicationStatus?: 'draft' | 'published';
+  constructionTypeId?: string;
+  constructionTypeUa?: string;
+  constructionTypeRu?: string;
+  fasteningTypeId?: string;
+  fasteningTypeUa?: string;
+  fasteningTypeRu?: string;
+  pairConfig?: string;
+  ringSizeMode?: string;
+  ringSizingStandard?: 'standard_diameter' | 'supplier_table';
+  ringMinDiameterMm?: number;
+  ringMaxDiameterMm?: number;
+  lengthAdjustMode?: string;
+  minLengthCm?: number;
+  maxLengthCm?: number;
+  fasteningPositionsCm?: number[];
+  tryonSpriteLeftUrl?: string | null;
+  tryonSpriteRightUrl?: string | null;
+  legacyArExempt?: boolean;
 }
 
 export interface StorefrontGroup {

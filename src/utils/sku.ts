@@ -22,7 +22,9 @@
 export const STRUCTURED_SKU_REGEX =
   /^[KSCBPR][GWM]-[A-Z0-9]{2,10}(?:-[A-Z0-9]{1,8})?$/;
 
-const SIZED_CATEGORY_LETTERS = new Set(['K', 'C', 'B']);
+export const SHORT_SEQUENTIAL_SKU_REGEX = /^[A-Z]{2}\d{3,6}$/;
+
+const SIZED_CATEGORY_LETTERS = new Set(['K', 'C', 'B', 'R']);
 
 const CYRILLIC_TO_LATIN_MAP: Record<string, string> = {
   а: 'A',
@@ -545,13 +547,15 @@ export function validateStructuredSku(raw: string): SkuValidationResult {
     };
   }
 
-  const isStandardTemplate = STRUCTURED_SKU_REGEX.test(normalized);
+  const isStandardTemplate =
+    SHORT_SEQUENTIAL_SKU_REGEX.test(normalized) ||
+    STRUCTURED_SKU_REGEX.test(normalized);
   if (!isStandardTemplate) {
     return {
       valid: true,
       isStandardTemplate: false,
       normalized,
-      hint: 'Рекомендуемый компактный формат: [К][П]-[МОДЕЛЬ] или [К][П]-[МОДЕЛЬ]-[РАЗМЕР], например CW-93649-45, KG-4821-175, SG-9012',
+      hint: 'Рекомендуемый короткий формат: SP001, CP012, CR005, BP003, RP018 (или [К][П]-[МОДЕЛЬ])',
     };
   }
 
@@ -560,6 +564,143 @@ export function validateStructuredSku(raw: string): SkuValidationResult {
     isStandardTemplate: true,
     normalized,
   };
+}
+
+/**
+ * Resolves the 2-letter short sequential SKU prefix:
+ *   Category: S (earrings/cuff), C (chain), B (bracelet/anklet), R (ring), P (pendant/cross), K (brooch), N (set)
+ *   Coating:  P (позолота / gold), R (родий / rhodium / silver / steel), M (микс / bicolor)
+ *
+ * Examples:
+ *   Серьги + позолота -> SP   | Серьги + родий -> SR
+ *   Цепочка + позолота -> CP  | Цепочка + родий -> CR
+ *   Браслет + позолота -> BP  | Браслет + родий -> BR
+ *   Кольцо + позолота -> RP   | Кольцо + родий -> RR
+ */
+export function getShortSkuPrefix(
+  category?: string | null,
+  coating?: string | null
+): string {
+  const normCat = (category || '').trim().toLowerCase();
+  let catLetter = 'S';
+  if (
+    normCat === 'earring' ||
+    normCat === 'earrings' ||
+    normCat === 'cuff' ||
+    normCat.includes('серьг') ||
+    normCat.includes('сереж') ||
+    normCat.includes('кафф')
+  ) {
+    catLetter = 'S';
+  } else if (
+    normCat === 'chain' ||
+    normCat === 'chains' ||
+    normCat.includes('цепоч') ||
+    normCat.includes('ланцюж') ||
+    normCat.includes('колье') ||
+    normCat.includes('кольє')
+  ) {
+    catLetter = 'C';
+  } else if (
+    normCat === 'bracelet' ||
+    normCat === 'bracelets' ||
+    normCat === 'anklet' ||
+    normCat.includes('браслет')
+  ) {
+    catLetter = 'B';
+  } else if (
+    normCat === 'ring' ||
+    normCat === 'rings' ||
+    normCat.includes('кольц') ||
+    normCat.includes('каблуч')
+  ) {
+    catLetter = 'R';
+  } else if (
+    normCat === 'pendant' ||
+    normCat === 'pendants' ||
+    normCat === 'cross' ||
+    normCat.includes('кулон') ||
+    normCat.includes('подвес') ||
+    normCat.includes('підвіс') ||
+    normCat.includes('крест') ||
+    normCat.includes('хрест')
+  ) {
+    catLetter = 'P';
+  } else if (
+    normCat === 'brooch' ||
+    normCat.includes('брош') ||
+    normCat.includes('булавк')
+  ) {
+    catLetter = 'K';
+  } else if (normCat === 'set' || normCat.includes('комплект')) {
+    catLetter = 'N';
+  }
+
+  const normCoat = (coating || '').trim().toLowerCase();
+  let coatLetter = 'P';
+  if (BICOLOR_COATING_RE.test(normCoat)) {
+    coatLetter = 'M';
+  } else if (
+    WHITE_GOLD_RHODIUM_RE.test(normCoat) ||
+    /сталь|steel|серебр|сріб|silver/i.test(normCoat)
+  ) {
+    coatLetter = 'R';
+  } else {
+    coatLetter = 'P';
+  }
+
+  return `${catLetter}${coatLetter}`;
+}
+
+/**
+ * Auto-generates the next free short sequential SKU for a given category + coating
+ * by scanning existing DB SKUs with the same 2-letter prefix (e.g., SP001, CP014, RR008).
+ * Preserves digit width (>= 3 digits, e.g. SP00142 -> SP00143).
+ */
+export function generateShortSequentialSku(params: {
+  category?: string | null;
+  coating?: string | null;
+  existingSkus?: Iterable<string | null | undefined>;
+  minDigits?: number;
+  offset?: number;
+}): string {
+  const prefix = getShortSkuPrefix(params.category, params.coating);
+  const taken = new Set<string>();
+  let maxNum = 0;
+  let detectedWidth = params.minDigits ?? 3;
+
+  const prefixRegex = new RegExp(`^${prefix}-?(\\d{1,7})$`, 'i');
+
+  if (params.existingSkus) {
+    for (const raw of params.existingSkus) {
+      if (!raw) continue;
+      const key = normalizeSkuSearchKey(raw);
+      if (key) taken.add(key);
+
+      const clean = normalizeSkuCode(raw);
+      const match = clean.match(prefixRegex);
+      if (match) {
+        const digitsStr = match[1];
+        const parsed = parseInt(digitsStr, 10);
+        if (Number.isFinite(parsed) && parsed > maxNum) {
+          maxNum = parsed;
+        }
+        if (digitsStr.length > detectedWidth && digitsStr.length <= 5) {
+          detectedWidth = digitsStr.length;
+        }
+      }
+    }
+  }
+
+  const startNum = Math.max(1, maxNum + 1 + (params.offset ?? 0));
+  for (let n = startNum; n < startNum + 10000; n++) {
+    const candidate = `${prefix}${String(n).padStart(detectedWidth, '0')}`;
+    if (!taken.has(normalizeSkuSearchKey(candidate))) {
+      return candidate;
+    }
+  }
+
+  return `${prefix}${String(Date.now()).slice(-5)}`;
 }
 
 export interface GenerateStructuredSkuParams {
@@ -716,8 +857,26 @@ export function buildVariantSku(
   parentSku: string,
   variantSize: string
 ): string {
-  const cleanParent = normalizeSkuCode(parentSku) || 'PG-1001';
-  const sizeToken = formatSizeSkuToken(variantSize, 1);
+  const cleanParent = normalizeSkuCode(parentSku) || 'SP001';
+  const trimmedSize = (variantSize || '').trim();
+  const adjMatch = trimmedSize.match(
+    /^(\d+(?:[.,]\d+)?)\s*\+\s*(\d+(?:[.,]\d+)?)\s*(?:см|cm)?$/i
+  );
+  const sizeToken = adjMatch
+    ? `${adjMatch[1].replace(/[.,]/g, '')}P${adjMatch[2].replace(/[.,]/g, '')}`
+    : formatSizeSkuToken(variantSize, 1);
+
+  // Short sequential format e.g. SP001, CP012, BR004, RP018
+  if (SHORT_SEQUENTIAL_SKU_REGEX.test(cleanParent)) {
+    const catLetter = cleanParent[0];
+    const isSized =
+      catLetter === 'C' || catLetter === 'B' || catLetter === 'R';
+    if (!isSized || !sizeToken) {
+      return cleanParent;
+    }
+    return `${cleanParent}-${sizeToken}`;
+  }
+
   const parts = cleanParent.split('-');
 
   // Compact format [КП]-[МОДЕЛЬ] or [КП]-[МОДЕЛЬ]-[РАЗМЕР]
@@ -855,7 +1014,17 @@ export function matchesSkuOrTextSearch(
  */
 export function sanitizeVariantSize(raw: string | null | undefined): string {
   const trimmed = (raw || '').trim().replace(/\s+/g, ' ');
-  if (!trimmed) return 'Универсальный';
+  if (!trimmed) return 'Універсальний';
+
+  // Preserve adjustable length notation e.g. "45 + 5 см" -> "45+5 см"
+  const adjLen = trimmed.match(
+    /^(\d+(?:[.,]\d+)?)\s*\+\s*(\d+(?:[.,]\d+)?)\s*(?:см|cm)?$/i
+  );
+  if (adjLen) {
+    const base = adjLen[1].replace(',', '.');
+    const ext = adjLen[2].replace(',', '.');
+    return `${base}+${ext} см`;
+  }
 
   const pureNum = trimmed.match(/^(\d+)[,.](\d+)$/);
   if (pureNum) {

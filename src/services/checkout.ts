@@ -255,6 +255,265 @@ function isMissingColumnOrTableError(err: unknown): boolean {
   );
 }
 
+function isRlsOrPermissionError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const obj = err as { code?: unknown; message?: unknown; details?: unknown };
+  const code = String(obj.code || '');
+  const msg = `${String(obj.message || '')} ${String(obj.details || '')}`.toLowerCase();
+  return (
+    code === '42501' ||
+    msg.includes('row-level security') ||
+    msg.includes('permission denied') ||
+    msg.includes('violates row-level security')
+  );
+}
+
+export interface SupabaseErrorInfo {
+  code: string;
+  message: string;
+  details: string;
+  hint: string;
+  summary: string;
+}
+
+export function extractSupabaseErrorDetails(err: unknown): SupabaseErrorInfo {
+  if (err instanceof Error) {
+    const anyErr = err as Error & {
+      code?: unknown;
+      details?: unknown;
+      hint?: unknown;
+    };
+    const code = String(anyErr.code || '').trim();
+    const message = String(err.message || '').trim();
+    const details = String(anyErr.details || '').trim();
+    const hint = String(anyErr.hint || '').trim();
+    const parts = [
+      code ? `[${code}]` : '',
+      message,
+      details && !message.includes(details) ? `(${details})` : '',
+      hint && !message.includes(hint) ? `Подсказка: ${hint}` : '',
+    ].filter(Boolean);
+    return {
+      code,
+      message,
+      details,
+      hint,
+      summary: parts.join(' ').trim() || 'Неизвестная ошибка',
+    };
+  }
+
+  if (err && typeof err === 'object') {
+    const obj = err as {
+      code?: unknown;
+      message?: unknown;
+      details?: unknown;
+      hint?: unknown;
+      error?: unknown;
+    };
+    const code = String(obj.code || '').trim();
+    const message = String(obj.message || obj.error || '').trim();
+    const details = String(obj.details || '').trim();
+    const hint = String(obj.hint || '').trim();
+    const parts = [
+      code ? `[${code}]` : '',
+      message,
+      details && !message.includes(details) ? `(${details})` : '',
+      hint && !message.includes(hint) ? `Подсказка: ${hint}` : '',
+    ].filter(Boolean);
+    return {
+      code,
+      message,
+      details,
+      hint,
+      summary: parts.join(' ').trim() || JSON.stringify(obj),
+    };
+  }
+
+  const text = String(err || '').trim();
+  return {
+    code: '',
+    message: text,
+    details: '',
+    hint: '',
+    summary: text || 'Неизвестная ошибка',
+  };
+}
+
+export function isInsufficientStockError(err: unknown): boolean {
+  const info = extractSupabaseErrorDetails(err);
+  if (
+    info.code === '42501' ||
+    info.code === '42703' ||
+    info.code === '42P01' ||
+    info.code === '42883' ||
+    info.code === 'PGRST202' ||
+    info.code === 'PGRST204' ||
+    info.code === 'PGRST205'
+  ) {
+    return false;
+  }
+  const combined = `${info.message} ${info.details} ${info.hint}`.toLowerCase();
+  if (
+    combined.includes('row-level security') ||
+    combined.includes('permission denied') ||
+    combined.includes('does not exist') ||
+    combined.includes('schema cache')
+  ) {
+    return false;
+  }
+  return (
+    combined.includes('out of stock') ||
+    combined.includes('insufficient') ||
+    combined.includes('not enough') ||
+    combined.includes('недостат') ||
+    combined.includes('закінчив') ||
+    combined.includes('закончил') ||
+    combined.includes('немає в наявності') ||
+    combined.includes('нет в наличии') ||
+    combined.includes('available_qty') ||
+    combined.includes('stock_qty')
+  );
+}
+
+export function extractCheckoutErrorMessage(
+  err: unknown,
+  lang: 'UA' | 'RU' | 'EN' = 'UA'
+): string {
+  const info = extractSupabaseErrorDetails(err);
+  if (isInsufficientStockError(err)) {
+    if (info.message) return info.message;
+    return lang === 'UA'
+      ? 'Товар закінчився під час оформлення'
+      : lang === 'EN'
+        ? 'Item went out of stock during checkout'
+        : 'Товар закончился во время оформления';
+  }
+  if (info.summary && info.summary !== 'Неизвестная ошибка') {
+    return info.summary;
+  }
+  return lang === 'UA'
+    ? 'Помилка оформлення замовлення. Перевірте консоль браузера.'
+    : lang === 'EN'
+      ? 'Checkout error. Please check the browser console.'
+      : 'Ошибка оформления заказа. Проверьте консоль браузера.';
+}
+
+function normalizeSizeTokenForMatch(raw: string | null | undefined): {
+  exact: string;
+  semantic: string;
+  numeric: string | null;
+} {
+  const trimmed = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+  if (!trimmed) {
+    return { exact: '', semantic: '', numeric: null };
+  }
+  if (
+    /^(універсал|универсал|universal|one\s*size|б\/р|без\s*розм|без\s*разм|std)/i.test(
+      trimmed
+    )
+  ) {
+    return { exact: trimmed, semantic: '__universal__', numeric: null };
+  }
+  if (/^(регульов|регулир|adjustable)/i.test(trimmed)) {
+    return { exact: trimmed, semantic: '__adjustable__', numeric: null };
+  }
+  const adjMatch = trimmed.match(
+    /^(\d+(?:[.,]\d+)?)\s*\+\s*(\d+(?:[.,]\d+)?)\s*(?:см|cm)?$/i
+  );
+  if (adjMatch) {
+    const baseNum = String(Number(adjMatch[1].replace(',', '.')));
+    const extNum = String(Number(adjMatch[2].replace(',', '.')));
+    return {
+      exact: trimmed,
+      semantic: `adj:${baseNum}+${extNum}`,
+      numeric: null,
+    };
+  }
+  const numMatch = trimmed.match(
+    /^(\d+(?:[.,]\d+)?)(?:\s*(?:см|мм|cm|mm))?$/i
+  );
+  if (numMatch) {
+    const normalizedNum = String(Number(numMatch[1].replace(',', '.')));
+    return {
+      exact: trimmed,
+      semantic: `num:${normalizedNum}`,
+      numeric: normalizedNum,
+    };
+  }
+  return { exact: trimmed, semantic: trimmed, numeric: null };
+}
+
+/**
+ * Matches a cart item's selectedSize against product variants robustly across
+ * UA/RU translations ("Універсальний" <-> "Универсальный") and numeric units
+ * ("55" <-> "55 см"). Never silently picks a wrong size on multi-size products.
+ */
+export function findMatchingVariant<
+  T extends { variant_size?: string | null; available_qty?: number },
+>(variants: T[] | undefined, selectedSize?: string | null): T | null {
+  if (!variants || variants.length === 0) return null;
+
+  const target = normalizeSizeTokenForMatch(selectedSize);
+  if (!target.exact) {
+    return variants.find((v) => Number(v.available_qty ?? 0) > 0) ?? variants[0];
+  }
+
+  const pickBest = (candidates: T[]): T | null => {
+    if (candidates.length === 0) return null;
+    return (
+      candidates.find((v) => Number(v.available_qty ?? 0) > 0) ?? candidates[0]
+    );
+  };
+
+  // 1. Exact trimmed/case-insensitive match
+  const exactMatches = variants.filter(
+    (v) => normalizeSizeTokenForMatch(v.variant_size).exact === target.exact
+  );
+  if (exactMatches.length > 0) return pickBest(exactMatches);
+
+  // 2. Semantic match (Universal RU<->UA, Adjustable RU<->UA, or numeric "55" <-> "55 см")
+  const semanticMatches = variants.filter((v) => {
+    const cand = normalizeSizeTokenForMatch(v.variant_size);
+    if (cand.semantic && cand.semantic === target.semantic) return true;
+    if (target.numeric && cand.numeric && cand.numeric === target.numeric) {
+      return true;
+    }
+    return false;
+  });
+  if (semanticMatches.length > 0) return pickBest(semanticMatches);
+
+  // 3. Single-variant product (e.g. earrings with 1 size row)
+  if (variants.length === 1) {
+    return variants[0];
+  }
+
+  console.warn('[LoveLook Checkout] Variant size mismatch:', {
+    selectedSize,
+    availableSizes: variants.map((v) => ({
+      size: v.variant_size,
+      available_qty: v.available_qty,
+    })),
+  });
+  return null;
+}
+
+function generateClientUuid(): string {
+  if (
+    typeof crypto !== 'undefined' &&
+    typeof crypto.randomUUID === 'function'
+  ) {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
 function normalizeOrderStatus(raw: unknown): OrderStatus {
   const st = String(raw ?? 'NEW').toUpperCase();
   if (
@@ -316,13 +575,32 @@ function mapSupabaseOrderRow(
     (it: Record<string, unknown>, idx: number) => {
       const pv = (it.product_variants || {}) as Record<string, unknown>;
       const prod = (pv.products || {}) as Record<string, unknown>;
+      const snapItem = receiptFallback?.items?.[idx];
+      const resolvedName =
+        String(prod.name_ua ?? '').trim() ||
+        String(prod.name_ru ?? '').trim() ||
+        String(prod.name ?? '').trim() ||
+        String(prod.our_sku ?? '').trim() ||
+        String(snapItem?.productName ?? '').trim() ||
+        'Прикраса';
+      const resolvedSize =
+        String(pv.variant_size ?? '').trim() ||
+        String(pv.size ?? '').trim() ||
+        String(snapItem?.size ?? '').trim() ||
+        '';
+      const resolvedSku =
+        String(pv.variant_sku ?? '').trim() ||
+        String(pv.sku ?? '').trim() ||
+        String(prod.our_sku ?? '').trim() ||
+        String(snapItem?.sku ?? '').trim() ||
+        '';
       return {
         id: String(it.id ?? `${id}-${idx}`),
         qty: Math.max(1, Number(it.qty ?? 1)),
         unitPrice: Math.round(Number(it.unit_price ?? 0)),
-        productName: String(prod.name ?? 'Украшение'),
-        size: String(pv.size ?? ''),
-        sku: String(pv.sku ?? ''),
+        productName: resolvedName,
+        size: resolvedSize,
+        sku: resolvedSku,
       };
     }
   );
@@ -469,6 +747,76 @@ export async function submitOrderWithReserve(payload: OrderPayload): Promise<{
   const paymentStatus: PaymentStatus = payload.payment_status ?? 'UNPAID';
   const messengerContact = (payload.messenger_contact || '').trim();
 
+  // 0. Проверяем реальные остатки в public.product_variants до списания (для точной диагностики)
+  if (payload.items.length > 0) {
+    const variantIds = Array.from(
+      new Set(payload.items.map((i) => i.variant_id).filter(Boolean))
+    );
+    let precheckRows: Record<string, unknown>[] | null = null;
+    const precheckRes = await supabase
+      .from('product_variants')
+      .select('id, variant_size, variant_sku, stock_qty, reserved_qty, available_qty')
+      .in('id', variantIds);
+
+    if (!precheckRes.error) {
+      precheckRows = (precheckRes.data || []) as Record<string, unknown>[];
+    } else if (isMissingColumnOrTableError(precheckRes.error)) {
+      const fallbackRes = await supabase
+        .from('product_variants')
+        .select('*')
+        .in('id', variantIds);
+      if (!fallbackRes.error) {
+        precheckRows = (fallbackRes.data || []) as Record<string, unknown>[];
+      } else {
+        console.warn('[LoveLook Checkout] Stock pre-check warning:', fallbackRes.error);
+      }
+    } else {
+      console.warn('[LoveLook Checkout] Stock pre-check error:', precheckRes.error);
+    }
+
+    if (precheckRows) {
+      const byId = new Map(precheckRows.map((r) => [String(r.id), r]));
+      const debugSnapshot = payload.items.map((item, idx) => {
+        const row = byId.get(item.variant_id);
+        const stockQty = Number(row?.stock_qty ?? 0);
+        const reservedQty = Number(row?.reserved_qty ?? 0);
+        const availableQty =
+          row && row.available_qty !== undefined && row.available_qty !== null
+            ? Number(row.available_qty)
+            : Math.max(0, stockQty - reservedQty);
+        return {
+          variant_id: item.variant_id,
+          requested_qty: item.qty,
+          found: Boolean(row),
+          db_size: row?.variant_size ?? null,
+          stock_qty: row ? stockQty : null,
+          reserved_qty: row ? reservedQty : null,
+          available_qty: row ? availableQty : null,
+          label: payload.item_snapshots?.[idx]?.productName || item.variant_id,
+          chosen_size: payload.item_snapshots?.[idx]?.size || '',
+        };
+      });
+      console.info('[LoveLook Checkout] Stock pre-check:', debugSnapshot);
+
+      const missingOrEmpty = debugSnapshot.find(
+        (d) => !d.found || (d.available_qty ?? 0) < d.requested_qty
+      );
+      if (missingOrEmpty) {
+        const sizeNote = missingOrEmpty.chosen_size
+          ? ` (${missingOrEmpty.chosen_size})`
+          : '';
+        if (!missingOrEmpty.found) {
+          throw new Error(
+            `Варіант товару «${missingOrEmpty.label}»${sizeNote} не знайдено в таблиці product_variants (id: ${missingOrEmpty.variant_id}).`
+          );
+        }
+        throw new Error(
+          `Недостатньо залишку для «${missingOrEmpty.label}»${sizeNote}: доступно ${missingOrEmpty.available_qty} шт. (на складі: ${missingOrEmpty.stock_qty}, у резерві: ${missingOrEmpty.reserved_qty}, запитано: ${missingOrEmpty.requested_qty}).`
+        );
+      }
+    }
+  }
+
   // 1. Атомарно резервируем остатки на складе (если есть Supabase-варианты)
   if (payload.items.length > 0) {
     const reservePayload = payload.items.map((i) => ({
@@ -481,8 +829,19 @@ export async function submitOrderWithReserve(payload: OrderPayload): Promise<{
     });
 
     if (reserveError) {
+      const info = extractSupabaseErrorDetails(reserveError);
+      console.error('[LoveLook Checkout] RPC reserve_order_items failed:', {
+        error: reserveError,
+        info,
+        reservePayload,
+      });
+      if (isInsufficientStockError(reserveError)) {
+        throw new Error(
+          info.message || 'Товар закінчився під час оформлення'
+        );
+      }
       throw new Error(
-        reserveError.message || 'Товар закончился во время оформления'
+        `Помилка резервування залишків (RPC reserve_order_items): ${info.summary}`
       );
     }
   }
@@ -528,24 +887,75 @@ export async function submitOrderWithReserve(payload: OrderPayload): Promise<{
     guest_access_code: accessCode,
   };
 
-  let { data: order, error: orderError } = await supabase
+  let order: {
+    id: string;
+    order_number?: string | null;
+    created_at?: string | null;
+  } | null = null;
+  let orderError: unknown = null;
+
+  const firstInsert = await supabase
     .from('orders')
     .insert(extendedOrderRow)
     .select('id, order_number, created_at')
     .single();
+  order = firstInsert.data;
+  orderError = firstInsert.error;
 
   if (orderError && isMissingColumnOrTableError(orderError)) {
-    const retry = await supabase
+    const retryBase = await supabase
       .from('orders')
       .insert(baseOrderRow)
       .select('id, order_number, created_at')
       .single();
-    order = retry.data;
-    orderError = retry.error;
+    order = retryBase.data;
+    orderError = retryBase.error;
+  }
+
+  // ВАЖНО: для гостя/покупателя RLS-политика orders_admin_select запрещает SELECT из orders,
+  // поэтому INSERT ... RETURNING (.select()) возвращает 42501 даже при разрешённом INSERT!
+  // Повторяем INSERT с клиентским UUID и БЕЗ .select() (Prefer: return=minimal).
+  if (orderError && isRlsOrPermissionError(orderError)) {
+    console.warn(
+      '[LoveLook Checkout] orders.insert().select() blocked by SELECT RLS; retrying insert without RETURNING:',
+      orderError
+    );
+    const clientOrderId = generateClientUuid();
+    const nowIso = new Date().toISOString();
+
+    let minimalErr: unknown = (
+      await supabase
+        .from('orders')
+        .insert({ id: clientOrderId, ...extendedOrderRow })
+    ).error;
+
+    if (minimalErr && isMissingColumnOrTableError(minimalErr)) {
+      minimalErr = (
+        await supabase
+          .from('orders')
+          .insert({ id: clientOrderId, ...baseOrderRow })
+      ).error;
+    }
+
+    if (!minimalErr) {
+      order = {
+        id: clientOrderId,
+        order_number: `LL-${clientOrderId.slice(0, 6).toUpperCase()}`,
+        created_at: nowIso,
+      };
+      orderError = null;
+    } else {
+      orderError = minimalErr;
+    }
   }
 
   if (orderError || !order) {
-    throw orderError || new Error('Не удалось создать заказ');
+    const info = extractSupabaseErrorDetails(orderError);
+    console.error('[LoveLook Checkout] orders.insert failed:', {
+      error: orderError,
+      info,
+    });
+    throw new Error(`Помилка створення замовлення (orders): ${info.summary}`);
   }
 
   // 4. Записываем позиции набора (для Supabase-вариантов)
@@ -559,7 +969,17 @@ export async function submitOrderWithReserve(payload: OrderPayload): Promise<{
       }))
     );
 
-    if (itemsError) throw itemsError;
+    if (itemsError) {
+      const info = extractSupabaseErrorDetails(itemsError);
+      console.error('[LoveLook Checkout] order_items.insert failed:', {
+        error: itemsError,
+        info,
+        orderId: order.id,
+      });
+      throw new Error(
+        `Помилка збереження позицій замовлення (order_items): ${info.summary}`
+      );
+    }
   }
 
   const orderNumber = String(order.order_number ?? order.id);
@@ -620,13 +1040,25 @@ const ORDER_ITEMS_SELECT_FRAGMENT = `
     id,
     qty,
     unit_price,
+    variant_id,
     product_variants (
-      size,
-      sku,
+      variant_size,
+      variant_sku,
       products (
-        name
+        name_ua,
+        name_ru,
+        our_sku
       )
     )
+  )
+`;
+
+const ORDER_ITEMS_MINIMAL_FRAGMENT = `
+  order_items (
+    id,
+    qty,
+    unit_price,
+    variant_id
   )
 `;
 
@@ -638,7 +1070,7 @@ async function queryOrdersSafe(
     error: { code?: string; message?: string; details?: string } | null;
   }>
 ): Promise<Record<string, unknown>[]> {
-  const extendedSelect = `
+  const buildExtended = (itemsFragment: string) => `
     id,
     order_number,
     customer_name,
@@ -655,10 +1087,10 @@ async function queryOrdersSafe(
     messenger_contact,
     guest_access_code,
     is_non_pickup,
-    ${ORDER_ITEMS_SELECT_FRAGMENT}
+    ${itemsFragment}
   `;
 
-  const baseSelect = `
+  const buildBase = (itemsFragment: string) => `
     id,
     order_number,
     customer_name,
@@ -668,23 +1100,33 @@ async function queryOrdersSafe(
     total_amount,
     set_discount_amount,
     created_at,
-    ${ORDER_ITEMS_SELECT_FRAGMENT}
+    ${itemsFragment}
   `;
 
-  const first = await buildQuery(extendedSelect);
-  if (!first.error) {
-    return (first.data || []) as Record<string, unknown>[];
-  }
+  const candidates = [
+    buildExtended(ORDER_ITEMS_SELECT_FRAGMENT),
+    buildBase(ORDER_ITEMS_SELECT_FRAGMENT),
+    buildExtended(ORDER_ITEMS_MINIMAL_FRAGMENT),
+    buildBase(ORDER_ITEMS_MINIMAL_FRAGMENT),
+  ];
 
-  if (isMissingColumnOrTableError(first.error)) {
-    const second = await buildQuery(baseSelect);
-    if (second.error) {
-      throw new Error(second.error.message || 'Не удалось загрузить заказы из Supabase');
+  let lastError: { code?: string; message?: string; details?: string } | null =
+    null;
+
+  for (const selectClause of candidates) {
+    const res = await buildQuery(selectClause);
+    if (!res.error) {
+      return (res.data || []) as Record<string, unknown>[];
     }
-    return (second.data || []) as Record<string, unknown>[];
+    lastError = res.error;
+    if (!isMissingColumnOrTableError(res.error)) {
+      break;
+    }
   }
 
-  throw new Error(first.error.message || 'Не удалось загрузить заказы из Supabase');
+  throw new Error(
+    lastError?.message || 'Не удалось загрузить заказы из Supabase'
+  );
 }
 
 export async function fetchSupabaseOrders(): Promise<SupabaseOrderRecord[]> {

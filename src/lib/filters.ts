@@ -3,6 +3,13 @@ import {
   ProductCategory,
   StorefrontGroup,
 } from '../types/jewelry';
+import {
+  DEFAULT_STONE_COLORS,
+  NO_STONE_COLOR_SLUG,
+  StoneColorRecord,
+  getEffectiveProductStoneColors,
+} from '../services/catalogTaxonomy';
+import { parseVariantAdjustableLength } from './productSubgroups';
 
 export interface FilterGroupDef {
   id: string;
@@ -483,3 +490,173 @@ export function computeDisjunctiveFacetCounts(
 
   return counts;
 }
+
+export const BRACELET_LENGTH_ADJUSTABLE_KEY = '__adjustable__';
+
+export interface BraceletLengthProfile {
+  exactLengthsCm: number[];
+  adjustable: boolean;
+  ranges: Array<{ min: number; max: number }>;
+}
+
+function normalizeBraceletCm(raw: number): number | null {
+  if (!Number.isFinite(raw)) return null;
+  // Convert mm values (e.g. 170–230 mm) to cm automatically
+  const cm = raw >= 100 && raw <= 300 ? raw / 10 : raw;
+  if (cm < 12 || cm > 30) return null;
+  return Math.round(cm * 2) / 2;
+}
+
+export function extractBraceletLengthProfile(
+  product: CatalogProduct
+): BraceletLengthProfile {
+  const exactSet = new Set<number>();
+  const ranges: Array<{ min: number; max: number }> = [];
+  let adjustable = false;
+
+  const inspectText = (raw: string | null | undefined) => {
+    const s = (raw || '').trim();
+    if (!s) return;
+    if (/регул|adjust|розсув|раздвиж|універс|универс/i.test(s)) {
+      adjustable = true;
+    }
+
+    const parsed = parseVariantAdjustableLength(s);
+    if (parsed.baseCm !== null) {
+      const baseNorm = normalizeBraceletCm(parsed.baseCm);
+      if (baseNorm !== null) {
+        exactSet.add(baseNorm);
+        if (parsed.mode === 'adjustable' && parsed.totalMaxCm !== null) {
+          adjustable = true;
+          const maxNorm = normalizeBraceletCm(parsed.totalMaxCm);
+          if (maxNorm !== null && maxNorm > baseNorm) {
+            ranges.push({ min: baseNorm, max: maxNorm });
+          }
+        }
+      }
+    }
+
+    // Also inspect explicit range formats like "17-20 см" or "17–19 cm"
+    const rangeRx = /(\d{2}(?:[.,]\d)?)\s*[-–—]\s*(\d{2}(?:[.,]\d)?)\s*(?:см|cm)?/gi;
+    let rm: RegExpExecArray | null;
+    while ((rm = rangeRx.exec(s)) !== null) {
+      const a = normalizeBraceletCm(parseFloat(rm[1].replace(',', '.')));
+      const b = normalizeBraceletCm(parseFloat(rm[2].replace(',', '.')));
+      if (a !== null && b !== null && b > a) {
+        adjustable = true;
+        exactSet.add(a);
+        ranges.push({ min: a, max: b });
+      }
+    }
+
+    // Standalone cm values like "18 см" or "17.5 cm"
+    const cmRx = /(?:^|[^\d.])(\d{2}(?:[.,]\d)?)\s*(?:см|cm)/gi;
+    let m: RegExpExecArray | null;
+    while ((m = cmRx.exec(s)) !== null) {
+      const v = normalizeBraceletCm(parseFloat(m[1].replace(',', '.')));
+      if (v !== null) exactSet.add(v);
+    }
+  };
+
+  if (product.lengthCm > 0) {
+    const norm = normalizeBraceletCm(product.lengthCm);
+    if (norm !== null) exactSet.add(norm);
+  }
+
+  for (const v of product.variants ?? []) {
+    if (v.length_mode === 'adjustable') {
+      adjustable = true;
+    }
+    if (typeof v.base_length_cm === 'number' && Number.isFinite(v.base_length_cm)) {
+      const baseNorm = normalizeBraceletCm(v.base_length_cm);
+      if (baseNorm !== null) {
+        exactSet.add(baseNorm);
+        if (
+          (v.length_mode === 'adjustable' || (v.extender_cm && v.extender_cm > 0)) &&
+          typeof v.extender_cm === 'number' &&
+          v.extender_cm > 0
+        ) {
+          adjustable = true;
+          const maxNorm = normalizeBraceletCm(baseNorm + v.extender_cm);
+          if (maxNorm !== null && maxNorm > baseNorm) {
+            ranges.push({ min: baseNorm, max: maxNorm });
+          }
+        }
+      }
+    }
+    inspectText(v.variant_size);
+  }
+
+  for (const s of product.sizes ?? []) {
+    inspectText(s);
+  }
+
+  // Fallback to product title/description if no structured variant lengths exist
+  if (exactSet.size === 0) {
+    inspectText(`${product.name} ${product.nameUa ?? ''} ${product.nameRu ?? ''}`);
+  }
+  if (exactSet.size === 0) {
+    inspectText(`${product.description} ${product.descriptionUa ?? ''} ${product.descriptionRu ?? ''}`);
+  }
+
+  return {
+    exactLengthsCm: Array.from(exactSet).sort((a, b) => a - b),
+    adjustable,
+    ranges,
+  };
+}
+
+export function getAvailableBraceletLengthKeys(bracelets: CatalogProduct[]): string[] {
+  const cmSet = new Set<number>([16, 17, 18, 19]);
+  let hasAdjustable = false;
+
+  for (const b of bracelets) {
+    const profile = extractBraceletLengthProfile(b);
+    if (profile.adjustable) hasAdjustable = true;
+    for (const cm of profile.exactLengthsCm) {
+      cmSet.add(cm);
+    }
+  }
+
+  const sortedCm = Array.from(cmSet)
+    .sort((a, b) => a - b)
+    .map((n) => String(n));
+
+  // Always expose Adjustable option alongside cm options
+  return [...sortedCm, ...(hasAdjustable || true ? [BRACELET_LENGTH_ADJUSTABLE_KEY] : [])];
+}
+
+export function matchesBraceletLengthKey(
+  product: CatalogProduct,
+  lengthKey: string
+): boolean {
+  if (!lengthKey || lengthKey === 'ALL') return true;
+  const profile = extractBraceletLengthProfile(product);
+  if (lengthKey === BRACELET_LENGTH_ADJUSTABLE_KEY) {
+    return profile.adjustable;
+  }
+  const targetCm = parseFloat(lengthKey);
+  if (!Number.isFinite(targetCm)) return true;
+
+  if (profile.exactLengthsCm.some((cm) => Math.abs(cm - targetCm) < 0.05)) {
+    return true;
+  }
+  if (profile.ranges.some((r) => targetCm >= r.min - 0.05 && targetCm <= r.max + 0.05)) {
+    return true;
+  }
+  return false;
+}
+
+export function matchesDynamicStoneColorSlug(
+  product: CatalogProduct,
+  stoneColorSlug: string,
+  availableColors: StoneColorRecord[] = DEFAULT_STONE_COLORS
+): boolean {
+  if (!stoneColorSlug || stoneColorSlug === 'ALL') return true;
+  const productSlugs = getEffectiveProductStoneColors(product, availableColors);
+  if (stoneColorSlug === NO_STONE_COLOR_SLUG) {
+    return productSlugs.length === 0 || productSlugs.includes(NO_STONE_COLOR_SLUG);
+  }
+  return productSlugs.includes(stoneColorSlug.toLowerCase());
+}
+

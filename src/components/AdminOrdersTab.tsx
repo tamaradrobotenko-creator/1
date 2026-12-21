@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CreditCard,
+  MapPin,
   MessageCircle,
   Package,
   RefreshCw,
@@ -16,6 +17,7 @@ import {
   ORDER_STATUS_NAMES,
   PAYMENT_METHOD_NAMES,
   PAYMENT_STATUS_NAMES,
+  PICKUP_NAMES,
   t,
 } from '../lib/i18n';
 import {
@@ -24,7 +26,12 @@ import {
   saveSupabaseOrderAdminMeta,
   SupabaseOrderRecord,
 } from '../services/checkout';
-import { AppLanguage, OrderStatus, PaymentStatus } from '../types/jewelry';
+import {
+  AppLanguage,
+  OrderStatus,
+  PaymentStatus,
+  PickupLocation,
+} from '../types/jewelry';
 import { buildMessengerOrderLink } from '../utils/messengerLinks';
 
 interface AdminOrdersTabProps {
@@ -60,6 +67,20 @@ function formatDeliveryType(
     : lang === 'EN'
       ? 'Nova Poshta'
       : 'Новая Почта';
+}
+
+function formatDeliveryAddressDisplay(
+  deliveryType: 'pickup' | 'nova_poshta' | 'ukrposhta',
+  address: string,
+  lang: AppLanguage
+): string {
+  const trimmed = String(address || '').trim();
+  if (!trimmed) return '';
+  if (deliveryType === 'pickup') {
+    const legacy = PICKUP_NAMES[lang][trimmed as PickupLocation];
+    if (legacy) return legacy;
+  }
+  return trimmed;
 }
 
 export const AdminOrdersTab: React.FC<AdminOrdersTabProps> = ({
@@ -269,13 +290,32 @@ export const AdminOrdersTab: React.FC<AdminOrdersTabProps> = ({
                     </p>
 
                     <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px]">
-                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#0F0F14] border border-[#2E2D38] text-neutral-200">
-                        <Truck className="w-3 h-3 text-[#E5C158] shrink-0" />
-                        <span className="truncate max-w-[260px]">
-                          {formatDeliveryType(ord.deliveryType, lang)}
-                          {ord.deliveryAddress ? ` · ${ord.deliveryAddress}` : ''}
-                        </span>
-                      </span>
+                      {(() => {
+                        const resolvedAddr = formatDeliveryAddressDisplay(
+                          ord.deliveryType,
+                          ord.deliveryAddress,
+                          lang
+                        );
+                        const fullDeliveryText = `${formatDeliveryType(
+                          ord.deliveryType,
+                          lang
+                        )}${resolvedAddr ? ` · ${resolvedAddr}` : ''}`;
+                        return (
+                          <span
+                            title={fullDeliveryText}
+                            className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#0F0F14] border border-[#2E2D38] text-neutral-200 max-w-full"
+                          >
+                            {ord.deliveryType === 'pickup' ? (
+                              <MapPin className="w-3 h-3 text-[#E5C158] shrink-0" />
+                            ) : (
+                              <Truck className="w-3 h-3 text-[#E5C158] shrink-0" />
+                            )}
+                            <span className="break-words sm:truncate sm:max-w-[420px]">
+                              {fullDeliveryText}
+                            </span>
+                          </span>
+                        );
+                      })()}
                       <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#0F0F14] border border-[#2E2D38] text-neutral-200">
                         <CreditCard className="w-3 h-3 text-[#E5C158] shrink-0" />
                         <span>{PAYMENT_METHOD_NAMES[lang][ord.paymentMethod]}</span>

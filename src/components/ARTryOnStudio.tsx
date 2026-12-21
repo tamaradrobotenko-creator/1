@@ -77,6 +77,7 @@ import {
   NormalizedChainLengthSprite,
   NormalizedEarringSprite,
   normalizeEarringSpriteFromUrl,
+  fetchSpriteBlobCached,
   NormalizedRingSprite,
   normalizeRingSpriteFromUrl,
   redrapeChainSpriteFromUrl,
@@ -88,6 +89,21 @@ import {
   resolveRingMetalFinishHint,
   Ring3DOverlay,
 } from './Ring3DOverlay';
+import {
+  Bracelet3DOverlay,
+  isBracelet3DWebGLAvailable,
+  renderBracelet3DToCanvas,
+} from './Bracelet3DOverlay';
+import {
+  BraceletCalibrationConfig,
+  getBraceletCalibration,
+  subscribeBraceletCalibration,
+} from '../utils/braceletCalibration';
+import {
+  extractWristSilhouetteFromImage,
+  WristSilhouetteProfile,
+  WristTemporalStabilizer,
+} from '../utils/wristGeometry';
 import { RingSizeGuideModal } from './RingSizeGuideModal';
 
 type SourceMode = 'STUDIO' | 'PHOTO';
@@ -120,6 +136,64 @@ function getSharedMediaPipeVision() {
     });
   }
   return cachedVisionPromise;
+}
+
+// Lazy singleton MediaPipe landmarkers so uploading/switching photos reuses compiled WASM models
+let cachedHandLandmarkerPromise: Promise<
+  Awaited<
+    ReturnType<
+      (typeof import('@mediapipe/tasks-vision'))['HandLandmarker']['createFromOptions']
+    >
+  >
+> | null = null;
+let cachedFaceLandmarkerPromise: Promise<
+  Awaited<
+    ReturnType<
+      (typeof import('@mediapipe/tasks-vision'))['FaceLandmarker']['createFromOptions']
+    >
+  >
+> | null = null;
+
+function getSharedHandLandmarker() {
+  if (!cachedHandLandmarkerPromise) {
+    cachedHandLandmarkerPromise = (async () => {
+      const { vision, fileset } = await getSharedMediaPipeVision();
+      return vision.HandLandmarker.createFromOptions(fileset, {
+        baseOptions: {
+          modelAssetPath:
+            'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
+        },
+        runningMode: 'IMAGE',
+        numHands: 1,
+        minHandDetectionConfidence: 0.2,
+        minHandPresenceConfidence: 0.2,
+      });
+    })().catch((err) => {
+      cachedHandLandmarkerPromise = null;
+      throw err;
+    });
+  }
+  return cachedHandLandmarkerPromise;
+}
+
+function getSharedFaceLandmarker() {
+  if (!cachedFaceLandmarkerPromise) {
+    cachedFaceLandmarkerPromise = (async () => {
+      const { vision, fileset } = await getSharedMediaPipeVision();
+      return vision.FaceLandmarker.createFromOptions(fileset, {
+        baseOptions: {
+          modelAssetPath:
+            'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
+        },
+        runningMode: 'IMAGE',
+        numFaces: 1,
+      });
+    })().catch((err) => {
+      cachedFaceLandmarkerPromise = null;
+      throw err;
+    });
+  }
+  return cachedFaceLandmarkerPromise;
 }
 
 interface SlotTransform {
@@ -1234,8 +1308,6 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
   const [testTransform, setTestTransform] = useState<SlotTransform>(() =>
     defaultTransformForSlot(selectedTestItem.category, 'PORTRAIT')
   );
-  const [pendulumAngle, setPendulumAngle] = useState(0);
-  const pendulumAngleRef = useRef(0);
   const [draggingSlot, setDraggingSlot] = useState<WearSlot | 'TEST' | null>(
     null
   );
@@ -1253,8 +1325,22 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
   activeSlotRef.current = activeSlot;
   const lastTrackedLandmarksRef = useRef<{
     face?: { landmarks: NormalizedLandmark[]; mediaW: number; mediaH: number; mirrored: boolean };
-    hand?: { landmarks: NormalizedLandmark[]; mediaW: number; mediaH: number; mirrored: boolean };
+    hand?: {
+      landmarks: NormalizedLandmark[];
+      mediaW: number;
+      mediaH: number;
+      mirrored: boolean;
+      wristSilhouette?: WristSilhouetteProfile | null;
+    };
   }>({});
+  const wristStabilizerRef = useRef<WristTemporalStabilizer>(
+    new WristTemporalStabilizer()
+  );
+  const [studioWristSilhouette, setStudioWristSilhouette] =
+    useState<WristSilhouetteProfile | null>(null);
+  const [braceletCal, setBraceletCal] = useState<BraceletCalibrationConfig>(() =>
+    getBraceletCalibration()
+  );
   const [ambientLighting, setAmbientLighting] = useState<AmbientLightingState>(
     DEFAULT_AMBIENT_LIGHTING
   );
@@ -1269,15 +1355,27 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
   const initializedDefaultWornRef = useRef(false);
   const lastAppliedSelectedIdRef = useRef<string | null>(null);
 
-  // Auto-normalized bracelet sprites (leveled to 0° horizontal & curved for wrist)
+  // Auto-normalized 2D fallback bracelet sprites (runs ONLY when WebGL 3D is unavailable or a product triggers 2D fallback — never double-warps 3D pipeline)
   const [normalizedBracelets, setNormalizedBracelets] = useState<
     Record<string, NormalizedBraceletSprite | null>
   >({});
   const normalizedBraceletsRef = useRef(normalizedBracelets);
   normalizedBraceletsRef.current = normalizedBracelets;
+  const [bracelet2DFallbackActive, setBracelet2DFallbackActive] =
+    useState(false);
 
   const wornBracelet = wornSlots.BRACELETS;
+
+  // Reset per-product 2D fallback flag whenever user selects a different bracelet
   useEffect(() => {
+    setBracelet2DFallbackActive(false);
+  }, [wornBracelet?.id, wornBracelet?.tryonSpriteUrl]);
+
+  useEffect(() => {
+    const needs2DFallback =
+      !isBracelet3DWebGLAvailable() || bracelet2DFallbackActive;
+    if (!needs2DFallback) return;
+
     const targets: CatalogProduct[] = [];
     if (wornBracelet) targets.push(wornBracelet);
     if (
@@ -1316,7 +1414,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [wornBracelet, activeCatalogProduct]);
+  }, [wornBracelet, activeCatalogProduct, bracelet2DFallbackActive]);
 
   const getResolvedBraceletVisual = useCallback(
     (product: CatalogProduct, rawSpriteUrl: string) => {
@@ -1880,47 +1978,99 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
     setTestTransform(defaultTransformForSlot(selectedTestItem.category, preset));
   }, [testPackMode, selectedTestItem]);
 
-  // Деликатное живое микро-покачивание (±1.1°) для подвесных серёг и кулонов в режимах STUDIO и PHOTO
-  const hasPendulumPiece =
-    testPackMode
-      ? selectedTestItem.category === 'EARRINGS' ||
-        selectedTestItem.category === 'PENDANTS'
-      : Boolean(wornSlots.EARRINGS || wornSlots.PENDANTS) &&
-        (sourceMode !== 'STUDIO' || studioPreset !== 'HAND');
-
+  // Preload studio model photos once on mount so switching Portrait / Decollete / Hand is instant
   useEffect(() => {
-    if (!hasPendulumPiece) {
-      pendulumAngleRef.current = 0;
-      setPendulumAngle(0);
-      return;
-    }
+    const urls = [
+      STUDIO_MODEL_IMAGES.PORTRAIT,
+      STUDIO_MODEL_IMAGES.DECOLLETE,
+      STUDIO_MODEL_IMAGES.HAND,
+    ];
+    urls.forEach((src) => {
+      if (!src) return;
+      const img = new Image();
+      img.decoding = 'async';
+      img.src = src;
+    });
+  }, []);
 
-    let rafId = 0;
-    const startMs = performance.now();
-    let lastCommitMs = 0;
+  // Warm the shared sprite blob cache during idle time for the next 3 carousel products
+  useEffect(() => {
+    const upcomingUrls = carouselProducts
+      .slice(0, 4)
+      .map((p) => p.tryonSpriteUrl || p.arContract?.layers?.primary || '')
+      .filter(Boolean);
+    if (upcomingUrls.length === 0) return;
 
-    const step = (now: number) => {
-      const elapsed = (now - startMs) / 1000;
-      const rounded = Number((Math.sin(elapsed * 1.85) * 1.1).toFixed(2));
-      if (
-        now - lastCommitMs >= 32 &&
-        Math.abs(rounded - pendulumAngleRef.current) >= 0.08
-      ) {
-        lastCommitMs = now;
-        pendulumAngleRef.current = rounded;
-        setPendulumAngle(rounded);
-      }
-      rafId = requestAnimationFrame(step);
+    let cancelled = false;
+    const warm = () => {
+      if (cancelled) return;
+      upcomingUrls.forEach((url) => {
+        void fetchSpriteBlobCached(url);
+      });
     };
 
-    rafId = requestAnimationFrame(step);
-    return () => cancelAnimationFrame(rafId);
-  }, [hasPendulumPiece, sourceMode]);
+    const idleWindow = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof idleWindow.requestIdleCallback === 'function') {
+      const idleId = idleWindow.requestIdleCallback(warm, { timeout: 1200 });
+      return () => {
+        cancelled = true;
+        idleWindow.cancelIdleCallback?.(idleId);
+      };
+    }
+    const timer = window.setTimeout(warm, 350);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [carouselProducts]);
+
+  useEffect(() => {
+    return subscribeBraceletCalibration((nextCal) => {
+      setBraceletCal(nextCal);
+    });
+  }, []);
+
+  const refreshStudioWristSilhouette = useCallback(
+    (imgEl: HTMLImageElement | null, stageW: number, stageH: number) => {
+      if (!imgEl || !imgEl.complete || imgEl.naturalWidth < 16 || stageW < 32 || stageH < 32) {
+        return;
+      }
+      const metrics = computeStudioHandMetrics(stageW, stageH);
+      const profile = extractWristSilhouetteFromImage({
+        image: imgEl,
+        stageW,
+        stageH,
+        objectPosX: STUDIO_HAND_OBJECT_POS_X,
+        objectPosY: STUDIO_HAND_OBJECT_POS_Y,
+        mirrored: false,
+        wristXPct: metrics.wristXPct,
+        wristYPct: metrics.wristYPct,
+        wristAngleDeg: metrics.wristAngleDeg,
+        estimatedWristWidthPx: metrics.wristWidthPx,
+      });
+      if (profile) {
+        setStudioWristSilhouette(profile);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (sourceMode !== 'STUDIO' || studioPreset !== 'HAND') return;
+    const imgEl = studioBgImgRef.current;
+    if (imgEl && imgEl.complete && imgEl.naturalWidth > 0) {
+      refreshStudioWristSilhouette(imgEl, stageSize.width, stageSize.height);
+    }
+  }, [sourceMode, studioPreset, stageSize.width, stageSize.height, refreshStudioWristSilhouette]);
 
   const clearTrackedAnchors = useCallback(() => {
     faceAnchorsRef.current = null;
     handAnchorsRef.current = null;
     lastTrackedLandmarksRef.current = {};
+    wristStabilizerRef.current.reset();
     setFaceAnchors(null);
     setHandAnchors(null);
   }, []);
@@ -2044,144 +2194,164 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
         const detCtx = detCanvas.getContext('2d');
         detCtx?.drawImage(img, 0, 0, detW, detH);
 
-        const { vision, fileset } = await getSharedMediaPipeVision();
-        if (cancelled) return;
-
         let detectedAny = false;
 
         if (photoTrackingKind === 'HAND') {
-          const handLm = await vision.HandLandmarker.createFromOptions(
-            fileset,
-            {
-              baseOptions: {
-                modelAssetPath:
-                  'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
-              },
-              runningMode: 'IMAGE',
-              numHands: 1,
-              minHandDetectionConfidence: 0.2,
-              minHandPresenceConfidence: 0.2,
-            }
-          );
+          const handLm = await getSharedHandLandmarker();
+          if (cancelled) return;
+          let detectedHandLm = handLm.detect(detCanvas).landmarks?.[0] ?? null;
 
-          try {
-            if (cancelled) return;
-            let detectedHandLm = handLm.detect(detCanvas).landmarks?.[0] ?? null;
-
-            // Close-up hands whose fingers touch the photo edge benefit from outer padding
-            if (!detectedHandLm || detectedHandLm.length < 21) {
-              const padFrac = 0.2;
-              const padX = Math.round(detW * padFrac);
-              const padY = Math.round(detH * padFrac);
-              paddedCanvas = document.createElement('canvas');
-              paddedCanvas.width = detW + padX * 2;
-              paddedCanvas.height = detH + padY * 2;
-              const pCtx = paddedCanvas.getContext('2d');
-              if (pCtx) {
-                pCtx.fillStyle = '#18161a';
-                pCtx.fillRect(0, 0, paddedCanvas.width, paddedCanvas.height);
-                pCtx.drawImage(detCanvas, padX, padY);
-                const paddedRes = handLm.detect(paddedCanvas).landmarks?.[0];
-                if (paddedRes && paddedRes.length >= 21) {
-                  const invScaleX = paddedCanvas.width / detW;
-                  const invScaleY = paddedCanvas.height / detH;
-                  const offX = padX / paddedCanvas.width;
-                  const offY = padY / paddedCanvas.height;
-                  detectedHandLm = paddedRes.map((pt) => ({
-                    ...pt,
-                    x: (pt.x - offX) * invScaleX,
-                    y: (pt.y - offY) * invScaleY,
-                  }));
-                }
+          // Close-up hands whose fingers touch the photo edge benefit from outer padding
+          if (!detectedHandLm || detectedHandLm.length < 21) {
+            const padFrac = 0.2;
+            const padX = Math.round(detW * padFrac);
+            const padY = Math.round(detH * padFrac);
+            paddedCanvas = document.createElement('canvas');
+            paddedCanvas.width = detW + padX * 2;
+            paddedCanvas.height = detH + padY * 2;
+            const pCtx = paddedCanvas.getContext('2d');
+            if (pCtx) {
+              pCtx.fillStyle = '#18161a';
+              pCtx.fillRect(0, 0, paddedCanvas.width, paddedCanvas.height);
+              pCtx.drawImage(detCanvas, padX, padY);
+              const paddedRes = handLm.detect(paddedCanvas).landmarks?.[0];
+              if (paddedRes && paddedRes.length >= 21) {
+                const invScaleX = paddedCanvas.width / detW;
+                const invScaleY = paddedCanvas.height / detH;
+                const offX = padX / paddedCanvas.width;
+                const offY = padY / paddedCanvas.height;
+                detectedHandLm = paddedRes.map((pt) => ({
+                  ...pt,
+                  x: (pt.x - offX) * invScaleX,
+                  y: (pt.y - offY) * invScaleY,
+                }));
               }
             }
+          }
 
-            if (!cancelled && detectedHandLm && detectedHandLm.length >= 21) {
-              const computedHand = computeHandJewelryAnchors({
-                landmarks: detectedHandLm,
-                mediaW,
-                mediaH,
+          if (!cancelled && detectedHandLm && detectedHandLm.length >= 21) {
+            const seedHand = computeHandJewelryAnchors({
+              landmarks: detectedHandLm,
+              mediaW,
+              mediaH,
+              stageW,
+              stageH,
+              mirrored: false,
+              ringFinger: ringFingerRef.current,
+              alpha: 1,
+            });
+            if (seedHand) {
+              const photoWristSilhouette = extractWristSilhouetteFromImage({
+                image: img,
                 stageW,
                 stageH,
+                objectPosX: 0.5,
+                objectPosY: 0.5,
                 mirrored: false,
-                ringFinger: ringFingerRef.current,
-                alpha: 1,
+                wristXPct: seedHand.bracelet.xPct,
+                wristYPct: seedHand.bracelet.yPct,
+                wristAngleDeg: seedHand.bracelet.rollDeg,
+                estimatedWristWidthPx: seedHand.bracelet.wristWidthPx,
               });
-              if (computedHand) {
-                lastTrackedLandmarksRef.current.hand = {
+              const fusedHand =
+                computeHandJewelryAnchors({
                   landmarks: detectedHandLm,
                   mediaW,
                   mediaH,
+                  stageW,
+                  stageH,
                   mirrored: false,
-                };
-                handAnchorsRef.current = computedHand;
-                setHandAnchors(computedHand);
-                sampleAmbientFromSource(
-                  img,
-                  computedHand.bracelet.xPct,
-                  computedHand.bracelet.yPct,
-                  false
-                );
-                detectedAny = true;
-              }
+                  ringFinger: ringFingerRef.current,
+                  alpha: 1,
+                  wristSilhouette: photoWristSilhouette,
+                }) ?? seedHand;
+
+              const stabilized = wristStabilizerRef.current.update(
+                {
+                  xPct: fusedHand.bracelet.xPct,
+                  yPct: fusedHand.bracelet.yPct,
+                  rollDeg: fusedHand.bracelet.rollDeg,
+                  yawDeg: fusedHand.bracelet.wristYawDeg ?? 0,
+                  pitchDeg: fusedHand.bracelet.wristPitchDeg ?? 0,
+                  wristWidthPx: fusedHand.bracelet.wristWidthPx,
+                  perspectiveScaleX: fusedHand.bracelet.perspectiveScaleX,
+                  confidence: fusedHand.bracelet.landmarkConfidence ?? 0.9,
+                },
+                true
+              );
+
+              const computedHand: HandJewelryAnchors = {
+                ...fusedHand,
+                bracelet: {
+                  ...fusedHand.bracelet,
+                  xPct: stabilized.xPct,
+                  yPct: stabilized.yPct,
+                  rollDeg: stabilized.rollDeg,
+                  wristYawDeg: stabilized.yawDeg,
+                  wristPitchDeg: stabilized.pitchDeg,
+                  wristWidthPx: stabilized.wristWidthPx,
+                  perspectiveScaleX: stabilized.perspectiveScaleX,
+                },
+              };
+
+              lastTrackedLandmarksRef.current.hand = {
+                landmarks: detectedHandLm,
+                mediaW,
+                mediaH,
+                mirrored: false,
+                wristSilhouette: photoWristSilhouette,
+              };
+              handAnchorsRef.current = computedHand;
+              setHandAnchors(computedHand);
+              sampleAmbientFromSource(
+                img,
+                computedHand.bracelet.xPct,
+                computedHand.bracelet.yPct,
+                false
+              );
+              detectedAny = true;
             }
-          } finally {
-            handLm.close?.();
           }
         } else {
-          const faceLm = await vision.FaceLandmarker.createFromOptions(
-            fileset,
-            {
-              baseOptions: {
-                modelAssetPath:
-                  'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
-              },
-              runningMode: 'IMAGE',
-              numFaces: 1,
-            }
-          );
-          try {
-            if (cancelled) return;
-            const faceRes = faceLm.detect(detCanvas);
-            if (!cancelled && faceRes.faceLandmarks?.[0]?.length) {
-              const computedFace = computeFaceJewelryAnchors({
+          const faceLm = await getSharedFaceLandmarker();
+          if (cancelled) return;
+          const faceRes = faceLm.detect(detCanvas);
+          if (!cancelled && faceRes.faceLandmarks?.[0]?.length) {
+            const computedFace = computeFaceJewelryAnchors({
+              landmarks: faceRes.faceLandmarks[0],
+              mediaW,
+              mediaH,
+              stageW,
+              stageH,
+              mirrored: false,
+              alpha: 1,
+            });
+            if (computedFace) {
+              lastTrackedLandmarksRef.current.face = {
                 landmarks: faceRes.faceLandmarks[0],
                 mediaW,
                 mediaH,
-                stageW,
-                stageH,
                 mirrored: false,
-                alpha: 1,
-              });
-              if (computedFace) {
-                lastTrackedLandmarksRef.current.face = {
-                  landmarks: faceRes.faceLandmarks[0],
-                  mediaW,
-                  mediaH,
-                  mirrored: false,
-                };
-                faceAnchorsRef.current = computedFace;
-                setFaceAnchors(computedFace);
-                // Для серёг замеряем освещение прямо у видимой мочки уха, для колье — в зоне шеи
-                const photoAmbientTarget =
-                  activeSlotRef.current === 'EARRINGS'
-                    ? computedFace.leftEar.visible
-                      ? computedFace.leftEar
-                      : computedFace.rightEar.visible
-                        ? computedFace.rightEar
-                        : computedFace.neck
-                    : computedFace.neck;
-                sampleAmbientFromSource(
-                  img,
-                  photoAmbientTarget.xPct,
-                  photoAmbientTarget.yPct,
-                  false
-                );
-                detectedAny = true;
-              }
+              };
+              faceAnchorsRef.current = computedFace;
+              setFaceAnchors(computedFace);
+              // Для серёг замеряем освещение прямо у видимой мочки уха, для колье — в зоне шеи
+              const photoAmbientTarget =
+                activeSlotRef.current === 'EARRINGS'
+                  ? computedFace.leftEar.visible
+                    ? computedFace.leftEar
+                    : computedFace.rightEar.visible
+                      ? computedFace.rightEar
+                      : computedFace.neck
+                  : computedFace.neck;
+              sampleAmbientFromSource(
+                img,
+                photoAmbientTarget.xPct,
+                photoAmbientTarget.yPct,
+                false
+              );
+              detectedAny = true;
             }
-          } finally {
-            faceLm.close?.();
           }
         }
 
@@ -2607,6 +2777,9 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
 
   const handleRemoveSlot = (slot: WearSlot) => {
     intentionalSetSlotsRef.current.delete(slot);
+    if (wornSlots[slot]?.id === lastAppliedSelectedIdRef.current) {
+      lastAppliedSelectedIdRef.current = null;
+    }
     setWornSlots((prev) => {
       const next = { ...prev };
       delete next[slot];
@@ -3211,10 +3384,37 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
         mirrored: rawHand.mirrored,
         ringFinger,
         alpha: 1,
+        wristSilhouette: rawHand.wristSilhouette,
       });
       if (recomputedHand) {
-        handAnchorsRef.current = recomputedHand;
-        setHandAnchors(recomputedHand);
+        const stabilized = wristStabilizerRef.current.update(
+          {
+            xPct: recomputedHand.bracelet.xPct,
+            yPct: recomputedHand.bracelet.yPct,
+            rollDeg: recomputedHand.bracelet.rollDeg,
+            yawDeg: recomputedHand.bracelet.wristYawDeg ?? 0,
+            pitchDeg: recomputedHand.bracelet.wristPitchDeg ?? 0,
+            wristWidthPx: recomputedHand.bracelet.wristWidthPx,
+            perspectiveScaleX: recomputedHand.bracelet.perspectiveScaleX,
+            confidence: recomputedHand.bracelet.landmarkConfidence ?? 0.9,
+          },
+          true
+        );
+        const stabilizedHand: HandJewelryAnchors = {
+          ...recomputedHand,
+          bracelet: {
+            ...recomputedHand.bracelet,
+            xPct: stabilized.xPct,
+            yPct: stabilized.yPct,
+            rollDeg: stabilized.rollDeg,
+            wristYawDeg: stabilized.yawDeg,
+            wristPitchDeg: stabilized.pitchDeg,
+            wristWidthPx: stabilized.wristWidthPx,
+            perspectiveScaleX: stabilized.perspectiveScaleX,
+          },
+        };
+        handAnchorsRef.current = stabilizedHand;
+        setHandAnchors(stabilizedHand);
       }
     }
     const rawFace = lastTrackedLandmarksRef.current.face;
@@ -3552,16 +3752,33 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
           : slot === 'EARRINGS'
             ? getResolvedEarringVisual(product, rawSpriteUrl, 'R').spriteAspect
             : null;
+      const bracelet3DEnabled = isBracelet3DWebGLAvailable();
       const resolvedBraceletBaseAngle =
         spriteMetaOverride?.braceletBaseAngleDeg !== undefined
           ? spriteMetaOverride.braceletBaseAngleDeg
           : slot === 'BRACELETS'
-            ? getResolvedBraceletVisual(product, rawSpriteUrl)
-                .effectiveBaseAngleDeg
+            ? bracelet3DEnabled
+              ? 0
+              : getResolvedBraceletVisual(product, rawSpriteUrl)
+                  .effectiveBaseAngleDeg
             : 0;
 
       const resolvedChainLengthCm =
         slot === 'CHAINS' ? getResolvedChainLengthCm(product) : undefined;
+      const resolvedBraceletLengthCm =
+        slot === 'BRACELETS'
+          ? (() => {
+              const chosenSize = selectedSizeByProduct[product.id];
+              const match = chosenSize?.match(/(\d+(?:[.,]\d+)?)/);
+              if (match) {
+                const parsed = Number.parseFloat(match[1].replace(',', '.'));
+                if (Number.isFinite(parsed) && parsed >= 13 && parsed <= 25) {
+                  return parsed;
+                }
+              }
+              return product.lengthCm ?? null;
+            })()
+          : undefined;
 
       return computeJewelryPlacements({
         slot,
@@ -3577,6 +3794,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
           source: product.source,
           widthMm: product.widthMm,
           heightMm: product.heightMm,
+          lengthCm: resolvedBraceletLengthCm,
           baseAngleDeg: product.baseAngleDeg,
           defaultScale: product.defaultScale,
           chainLengthCm: resolvedChainLengthCm,
@@ -3591,6 +3809,8 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
           face: activeFace,
           hand: activeHand,
         },
+        studioWristSilhouette,
+        braceletCalibration: braceletCal,
       });
     },
     [
@@ -3599,6 +3819,9 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
       handAnchors,
       studioPreset,
       ringFinger,
+      selectedSizeByProduct,
+      studioWristSilhouette,
+      braceletCal,
       getResolvedBraceletVisual,
       getResolvedEarringVisual,
       getResolvedRingVisual,
@@ -3738,6 +3961,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
             mirrored: rawTracked.hand.mirrored,
             ringFinger: ringFingerRef.current,
             alpha: 1,
+            wristSilhouette: rawTracked.hand.wristSilhouette,
           })
         : null;
 
@@ -3955,6 +4179,67 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
                 }).catch(() => null)
               : null;
 
+          const snapWristWidthPx =
+            ((inst.braceletWrap?.wristWidthPx ?? inst.widthPx / 1.055) /
+              snapStageW) *
+            width *
+            inst.scale;
+          const snapBraceletPxPerMm = inst.braceletWrap?.pxPerMm
+            ? (inst.braceletWrap.pxPerMm / snapStageW) * width * inst.scale
+            : null;
+          const snapWristSilhouette =
+            sourceMode === 'PHOTO'
+              ? (rawTracked.hand?.wristSilhouette ?? null)
+              : studioPreset === 'HAND'
+                ? studioWristSilhouette
+                : null;
+          const snapUseMask =
+            snapWristSilhouette &&
+            snapWristSilhouette.confidence >= 0.28 &&
+            snapWristSilhouette.maskCanvas &&
+            snapWristSilhouette.measuredWristWidthPx > 16 &&
+            Math.abs(snapTr.fitOffsetX) < 4 &&
+            Math.abs(snapTr.fitOffsetY) < 6;
+          const bracelet3dSnapshot =
+            slot === 'BRACELETS'
+              ? await renderBracelet3DToCanvas({
+                  productId: product.id,
+                  productSku: product.ourSku,
+                  spriteUrl: rawPrimaryUrl,
+                  savedBaseAngleDeg: product.baseAngleDeg ?? 0,
+                  braceletWidthPx: snapDrawW,
+                  wristWidthPx: snapWristWidthPx,
+                  clearanceRatio: inst.braceletWrap?.clearanceRatio,
+                  wristYawDeg: inst.braceletWrap?.wristYawDeg ?? 0,
+                  wristPitchDeg: inst.braceletWrap?.wristPitchDeg,
+                  wristDepthRatio: inst.braceletWrap?.wristDepthRatio,
+                  topWidthRatio: inst.braceletWrap?.topWidthRatio,
+                  bottomWidthRatio: inst.braceletWrap?.bottomWidthRatio,
+                  rollDeg: inst.rollDeg,
+                  bandWidthMm: product.widthMm,
+                  pxPerMm: snapBraceletPxPerMm,
+                  metalFinishHint: resolveRingMetalFinishHint(product),
+                  lightAngleDeg: -ambientLighting.lightBiasX * 55 - 24,
+                  lightExposure:
+                    1.02 +
+                    (ambientLighting.luma - 0.55) * 0.42 +
+                    (smartLightEnabled ? 0.06 : 0),
+                  lightWarmth: ambientLighting.warmth * 2.2,
+                  wristMaskCanvas: snapUseMask
+                    ? snapWristSilhouette.maskCanvas
+                    : null,
+                  wristMaskWidthRatio: snapUseMask
+                    ? snapWristSilhouette.patchStageW /
+                      snapWristSilhouette.measuredWristWidthPx
+                    : null,
+                  wristMaskHeightRatio: snapUseMask
+                    ? snapWristSilhouette.patchStageH /
+                      snapWristSilhouette.measuredWristWidthPx
+                    : null,
+                  calibration: braceletCal,
+                }).catch(() => null)
+              : null;
+
           await new Promise<void>((resolve) => {
             const layerImg = new Image();
             layerImg.crossOrigin = 'anonymous';
@@ -3981,27 +4266,21 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
               ctx.save();
               ctx.globalAlpha = inst.opacity ?? 1;
               ctx.translate(targetX, targetY);
-              // Для пусет (гвоздиков) применяем наклон головы/мочки, для подвесок — гравитацию + деликатное покачивание
-              const snapSwayGain =
-                slot === 'EARRINGS' && !earringVisual?.isStud
-                  ? Math.max(
-                      0.65,
-                      Math.min(1, ((earringVisual?.spriteAspect ?? 1.8) - 0.8) * 0.35)
-                    )
-                  : 0;
-              const snapSwayDeg =
-                slot === 'EARRINGS'
-                  ? Math.max(-5, Math.min(5, pendulumAngleRef.current * snapSwayGain))
-                  : 0;
+              // Для пусет (гвоздиков) применяем наклон головы/мочки, для подвесок — гравитацию
               const finalRotDeg =
                 slot === 'EARRINGS' && earringVisual?.isStud
                   ? (inst.headRollDeg ?? inst.rollDeg)
-                  : inst.rollDeg + snapSwayDeg;
+                  : inst.rollDeg;
               ctx.rotate((finalRotDeg * Math.PI) / 180);
               const flipX =
-                (inst.perspectiveScaleX ?? 1) *
-                (earringVisual?.mirrorX ? -1 : 1);
-              const scaleY = inst.perspectiveScaleY ?? 1;
+                slot === 'BRACELETS' && bracelet3dSnapshot
+                  ? 1
+                  : (inst.perspectiveScaleX ?? 1) *
+                    (earringVisual?.mirrorX ? -1 : 1);
+              const scaleY =
+                slot === 'BRACELETS' && bracelet3dSnapshot
+                  ? 1
+                  : (inst.perspectiveScaleY ?? 1);
               if (flipX !== 1 || scaleY !== 1) {
                 ctx.scale(flipX, scaleY);
               }
@@ -4129,7 +4408,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
                 ctx.restore();
 
                 ctx.restore();
-              } else if (slot !== 'CHAINS') {
+              } else if (slot !== 'CHAINS' && !(slot === 'BRACELETS' && bracelet3dSnapshot)) {
                 const cx = box.drawX + drawW * 0.5 + optics.shadowOffsetX * 0.8;
                 const cy =
                   box.drawY +
@@ -4180,6 +4459,20 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
                   centerY - ring3dSnapshot.drawH * 0.5,
                   ring3dSnapshot.drawW,
                   ring3dSnapshot.drawH
+                );
+                ctx.restore();
+              } else if (slot === 'BRACELETS' && bracelet3dSnapshot) {
+                // Bracelet 3D already integrates adaptive lightExposure & warmth natively in PBR
+                // (omitting redundant canvas filter preserves 18K gold hue and CZ highlight headroom)
+                ctx.save();
+                ctx.imageSmoothingEnabled = true;
+                ctx.imageSmoothingQuality = 'high';
+                ctx.drawImage(
+                  bracelet3dSnapshot.canvas,
+                  -bracelet3dSnapshot.drawW * 0.5,
+                  -bracelet3dSnapshot.drawH * 0.5,
+                  bracelet3dSnapshot.drawW,
+                  bracelet3dSnapshot.drawH
                 );
                 ctx.restore();
               } else {
@@ -4567,8 +4860,17 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
               ref={studioBgImgRef}
               src={STUDIO_MODEL_IMAGES.HAND}
               alt="HAND"
+              decoding="async"
+              fetchPriority="high"
               referrerPolicy="no-referrer"
-              onLoad={(e) => sampleAmbientFromSource(e.currentTarget, 55, 36, false)}
+              onLoad={(e) => {
+                sampleAmbientFromSource(e.currentTarget, 55, 36, false);
+                refreshStudioWristSilhouette(
+                  e.currentTarget,
+                  stageRef.current?.clientWidth || stageSize.width,
+                  stageRef.current?.clientHeight || stageSize.height
+                );
+              }}
               style={{
                 objectPosition: `${Math.round(STUDIO_HAND_OBJECT_POS_X * 100)}% ${Math.round(STUDIO_HAND_OBJECT_POS_Y * 100)}%`,
               }}
@@ -4579,6 +4881,8 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
               ref={studioBgImgRef}
               src={STUDIO_MODEL_IMAGES[studioPreset]}
               alt={studioPreset}
+              decoding="async"
+              fetchPriority="high"
               referrerPolicy="no-referrer"
               onLoad={(e) =>
                 sampleAmbientFromSource(
@@ -4602,21 +4906,24 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
             style={{
               left: `${testTransform.x + testTransform.fitOffsetX}%`,
               top: `${testTransform.y + testTransform.fitOffsetY}%`,
-              transform: `translate(-50%, -50%) scale(${testTransform.scale}) rotate(${
-                testTransform.rotationDeg +
-                (selectedTestItem.category === 'EARRINGS' ||
-                selectedTestItem.category === 'PENDANTS'
-                  ? pendulumAngle
-                  : 0)
-              }deg)`,
+              transform: `translate(-50%, -50%) scale(${testTransform.scale}) rotate(${testTransform.rotationDeg}deg)`,
             }}
             className="absolute z-10 cursor-grab active:cursor-grabbing"
           >
-            <JewelryARVector
-              styleType={selectedTestItem.vectorStyle}
-              finish={selectedTestItem.finish}
-              className="w-40 h-40 sm:w-48 sm:h-48"
-            />
+            <div
+              className={
+                selectedTestItem.category === 'EARRINGS' ||
+                selectedTestItem.category === 'PENDANTS'
+                  ? 'll-pendulum-sway'
+                  : undefined
+              }
+            >
+              <JewelryARVector
+                styleType={selectedTestItem.vectorStyle}
+                finish={selectedTestItem.finish}
+                className="w-40 h-40 sm:w-48 sm:h-48"
+              />
+            </div>
           </div>
         ) : (
           visibleWornEntries.flatMap(({ slot, product }) => {
@@ -4690,32 +4997,34 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
                 earringVisual?.spriteUrl ||
                 chainVisual?.spriteUrl ||
                 rawSpriteSrc;
+              const useBracelet3D = isBraceletSlot && isBracelet3DWebGLAvailable();
               const isLayerPending =
-                Boolean(braceletVisual?.isPending) ||
+                (!useBracelet3D && Boolean(braceletVisual?.isPending)) ||
                 Boolean(ringVisual?.isPending) ||
                 Boolean(earringVisual?.isPending);
               const defaultAnchorY =
                 slot === 'RINGS' || slot === 'BRACELETS' ? 0.5 : 0.15;
-              const anchorX =
-                braceletVisual?.anchorX ??
-                ringVisual?.anchorX ??
-                earringVisual?.anchorX ??
-                chainVisual?.anchorX ??
-                product.anchorX ??
-                contract.anchors.attachPoint.x ??
-                0.5;
-              const anchorY =
-                braceletVisual?.anchorY ??
-                ringVisual?.anchorY ??
-                earringVisual?.anchorY ??
-                chainVisual?.anchorY ??
-                inst.chainAnchorY ??
-                product.anchorY ??
-                contract.anchors.attachPoint.y ??
-                defaultAnchorY;
+              const anchorX = useBracelet3D
+                ? 0.5
+                : (braceletVisual?.anchorX ??
+                  ringVisual?.anchorX ??
+                  earringVisual?.anchorX ??
+                  chainVisual?.anchorX ??
+                  product.anchorX ??
+                  contract.anchors.attachPoint.x ??
+                  0.5);
+              const anchorY = useBracelet3D
+                ? 0.5
+                : (braceletVisual?.anchorY ??
+                  ringVisual?.anchorY ??
+                  earringVisual?.anchorY ??
+                  chainVisual?.anchorY ??
+                  inst.chainAnchorY ??
+                  product.anchorY ??
+                  contract.anchors.attachPoint.y ??
+                  defaultAnchorY);
 
-              // Физика маятника/инерции: длинные подвески мягко покачиваются вокруг точки прокола,
-              // компактные кольца-конго качаются сдержаннее, а пусеты (гвоздики) жёстко повторяют наклон ушной мочки
+              // GPU-composited pendulum sway amplitude (0 when studs or non-pendulum pieces)
               const earringSwayGain =
                 isEarringSlot && !earringVisual?.isStud
                   ? Math.max(
@@ -4723,12 +5032,12 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
                       Math.min(1, ((earringVisual?.spriteAspect ?? 1.8) - 0.8) * 0.35)
                     )
                   : 0;
-              const sway = isEarringSlot
+              const swayAmpDeg = isEarringSlot
                 ? earringVisual?.isStud
                   ? 0
-                  : pendulumAngle * earringSwayGain
+                  : 1.1 * earringSwayGain
                 : contract.physics?.enabled && contract.physics.mode === 'PENDULUM'
-                  ? pendulumAngle
+                  ? 1.1
                   : 0;
               const baseRotDeg =
                 isEarringSlot && earringVisual?.isStud
@@ -4745,17 +5054,19 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
               });
               const opticsFilter = optics.cssFilter;
 
-              const scaleXFactor =
-                (inst.perspectiveScaleX ?? 1) *
-                (earringVisual?.mirrorX ? -1 : 1);
+              const scaleXFactor = useBracelet3D
+                ? 1
+                : (inst.perspectiveScaleX ?? 1) *
+                  (earringVisual?.mirrorX ? -1 : 1);
               // Immediate zero-latency vertical drape (`chainDropScaleY`) when raw sprite is shown;
               // once crisp redraped PNG is ready, aspect is baked in so vertical scale stays 1.0.
               const chainFallbackDropY =
                 slot === 'CHAINS' && !chainVisual?.isRedraped
                   ? (inst.chainDropScaleY ?? 1)
                   : 1;
-              const scaleYFactor =
-                (inst.perspectiveScaleY ?? 1) * chainFallbackDropY;
+              const scaleYFactor = useBracelet3D
+                ? 1
+                : (inst.perspectiveScaleY ?? 1) * chainFallbackDropY;
               // Narrow fixed 4–5% top-tip feather ONLY when raw sprite is shown (redraped canvas already bakes it
               // with non-stretching height so chain links stay sharp right up to the neck/shoulder edge).
               const chainRawFadePct = Number(
@@ -4774,7 +5085,9 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
                   key={
                     isRingSlot
                       ? 'RINGS_3D_STAGE'
-                      : `${slot}_${product.id}_${inst.keySuffix}`
+                      : useBracelet3D
+                        ? 'BRACELETS_3D_STAGE'
+                        : `${slot}_${product.id}_${inst.keySuffix}`
                   }
                   onPointerDown={(e) => handleLayerPointerDown(slot, product, e)}
                   onPointerMove={handleLayerPointerMove}
@@ -4785,7 +5098,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
                     top: `${inst.yPct}%`,
                     width: `${inst.widthPx.toFixed(1)}px`,
                     transformOrigin: `${anchorX * 100}% ${anchorY * 100}%`,
-                    transform: `translate(${-anchorX * 100}%, ${-anchorY * 100}%) rotate(${(baseRotDeg + sway).toFixed(2)}deg) scale(${(inst.scale * scaleXFactor).toFixed(4)}, ${(inst.scale * scaleYFactor).toFixed(4)})`,
+                    transform: `translate(${-anchorX * 100}%, ${-anchorY * 100}%) rotate(${baseRotDeg.toFixed(2)}deg) scale(${(inst.scale * scaleXFactor).toFixed(4)}, ${(inst.scale * scaleYFactor).toFixed(4)})`,
                     opacity: layerOpacity,
                   }}
                   className={`absolute z-10 cursor-grab active:cursor-grabbing transition-[opacity,box-shadow] duration-150 ${
@@ -4828,7 +5141,39 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
                         className="pointer-events-none absolute rounded-full"
                       />
                     </>
-                  ) : isRingSlot ? (
+                  ) : isBraceletSlot && !useBracelet3D ? (
+                    /* 2D fallback contact shadow (3D Bracelet 2.0 renders curved wrist-hugging shadows inside WebGL) */
+                    <>
+                      <div
+                        aria-hidden="true"
+                        style={{
+                          left: '50%',
+                          top: '59%',
+                          transform: `translate(calc(-50% + ${(optics.shadowOffsetX * 0.45).toFixed(1)}px), calc(-50% + ${(optics.shadowOffsetY * 0.6).toFixed(1)}px))`,
+                          width: '94%',
+                          height: '22%',
+                          background: `radial-gradient(ellipse at center, rgba(30,14,7,${Math.min(0.34, optics.contactShadowAlpha * 1.05).toFixed(2)}) 0%, rgba(30,14,7,${Math.min(0.16, optics.contactShadowAlpha * 0.5).toFixed(2)}) 52%, transparent 82%)`,
+                          mixBlendMode: 'multiply',
+                          filter: 'blur(2.2px)',
+                        }}
+                        className="pointer-events-none absolute rounded-full"
+                      />
+                      <div
+                        aria-hidden="true"
+                        style={{
+                          left: '50%',
+                          top: '67%',
+                          transform: `translate(calc(-50% + ${(optics.shadowOffsetX * 0.65).toFixed(1)}px), calc(-50% + ${(optics.shadowOffsetY * 0.9).toFixed(1)}px))`,
+                          width: '82%',
+                          height: '30%',
+                          background: `radial-gradient(ellipse at center, rgba(30,14,7,${Math.min(0.18, optics.contactShadowAlpha * 0.58).toFixed(2)}) 0%, transparent 78%)`,
+                          mixBlendMode: 'multiply',
+                          filter: 'blur(4px)',
+                        }}
+                        className="pointer-events-none absolute rounded-full"
+                      />
+                    </>
+                  ) : isBraceletSlot && useBracelet3D ? null : isRingSlot ? (
                     /* Двухуровневая мягкая контактная тень под нижней границей ободка строго на ширину кожи пальца (1-в-1 со снимком) */
                     <>
                       {/* 1. Плотная контактная тень прилегания металла к коже под нижней кромкой */}
@@ -4879,7 +5224,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
                     />
                   ) : null}
 
-                  {!isRingSlot && contract.layers.back && (
+                  {!isRingSlot && !useBracelet3D && contract.layers.back && (
                     <img
                       src={contract.layers.back}
                       alt=""
@@ -4899,7 +5244,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
                         }
                         spriteAspect={ringVisual?.spriteAspect ?? 0.65}
                         anchorY={anchorY}
-                        rollDeg={inst.rollDeg + sway}
+                        rollDeg={inst.rollDeg}
                         perspectiveScaleX={inst.perspectiveScaleX ?? 1}
                         metalFinishHint={resolveRingMetalFinishHint(product)}
                         lightAngleDeg={-ambientLighting.lightBiasX * 55 - 24}
@@ -4912,11 +5257,87 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
                         cssFilter={opticsFilter}
                       />
                     </div>
-                  ) : (
-                    <div className="relative w-full">
+                  ) : useBracelet3D ? (() => {
+                    const liveWristSilhouette =
+                      sourceMode === 'PHOTO'
+                        ? (lastTrackedLandmarksRef.current.hand?.wristSilhouette ?? null)
+                        : studioPreset === 'HAND'
+                          ? studioWristSilhouette
+                          : null;
+                    const liveUseMask =
+                      liveWristSilhouette &&
+                      liveWristSilhouette.confidence >= 0.28 &&
+                      liveWristSilhouette.maskCanvas &&
+                      liveWristSilhouette.measuredWristWidthPx > 16 &&
+                      Math.abs(tr.fitOffsetX) < 4 &&
+                      Math.abs(tr.fitOffsetY) < 6;
+                    return (
+                      <div className="relative w-full">
+                        {/* LoveLook Hybrid AR — Bracelet 2.1: true 3D elliptical wrap + dual-stage wrist occlusion */}
+                        <Bracelet3DOverlay
+                          productId={product.id}
+                          productSku={product.ourSku}
+                          spriteUrl={rawSpriteSrc}
+                          savedBaseAngleDeg={product.baseAngleDeg ?? 0}
+                          braceletWidthPx={inst.widthPx}
+                          wristWidthPx={
+                            inst.braceletWrap?.wristWidthPx ?? inst.widthPx / 1.055
+                          }
+                          clearanceRatio={inst.braceletWrap?.clearanceRatio}
+                          wristYawDeg={inst.braceletWrap?.wristYawDeg ?? 0}
+                          wristPitchDeg={inst.braceletWrap?.wristPitchDeg}
+                          wristDepthRatio={inst.braceletWrap?.wristDepthRatio}
+                          topWidthRatio={inst.braceletWrap?.topWidthRatio}
+                          bottomWidthRatio={inst.braceletWrap?.bottomWidthRatio}
+                          rollDeg={inst.rollDeg}
+                          bandWidthMm={product.widthMm}
+                          pxPerMm={inst.braceletWrap?.pxPerMm}
+                          metalFinishHint={resolveRingMetalFinishHint(product)}
+                          lightAngleDeg={-ambientLighting.lightBiasX * 55 - 24}
+                          lightExposure={
+                            1.02 +
+                            (ambientLighting.luma - 0.55) * 0.42 +
+                            (smartLightEnabled ? 0.06 : 0)
+                          }
+                          lightWarmth={ambientLighting.warmth * 2.2}
+                          wristMaskCanvas={
+                            liveUseMask ? liveWristSilhouette.maskCanvas : null
+                          }
+                          wristMaskWidthRatio={
+                            liveUseMask
+                              ? liveWristSilhouette.patchStageW /
+                                liveWristSilhouette.measuredWristWidthPx
+                              : null
+                          }
+                          wristMaskHeightRatio={
+                            liveUseMask
+                              ? liveWristSilhouette.patchStageH /
+                                liveWristSilhouette.measuredWristWidthPx
+                              : null
+                          }
+                          zoomScale={Math.max(1, stageZoom) * Math.max(1, inst.scale)}
+                          calibration={braceletCal}
+                          fallback2DSpriteUrl={braceletVisual?.spriteUrl || rawSpriteSrc}
+                          onFallback2D={() => setBracelet2DFallbackActive(true)}
+                        />
+                      </div>
+                    );
+                  })() : (
+                    <div
+                      className={`relative w-full ${swayAmpDeg > 0 ? 'll-pendulum-sway' : ''}`}
+                      style={
+                        swayAmpDeg > 0
+                          ? ({
+                              transformOrigin: `${anchorX * 100}% ${anchorY * 100}%`,
+                              '--ll-sway-deg': `${swayAmpDeg.toFixed(2)}deg`,
+                            } as React.CSSProperties)
+                          : undefined
+                      }
+                    >
                       <img
                         src={spriteSrc}
                         alt={product.name}
+                        decoding="async"
                         referrerPolicy="no-referrer"
                         style={{
                           filter: opticsFilter,
@@ -4987,7 +5408,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
                     </div>
                   )}
 
-                  {!isRingSlot && contract.layers.secondary && (
+                  {!isRingSlot && !useBracelet3D && contract.layers.secondary && (
                     <img
                       src={contract.layers.secondary}
                       alt=""

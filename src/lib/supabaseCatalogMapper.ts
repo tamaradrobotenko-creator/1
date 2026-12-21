@@ -8,20 +8,116 @@ import {
 } from '../types/jewelry';
 import { createDefaultArContract } from './firestoreService';
 import { localizeJewelryText, localizeVariantSize } from './i18n';
+import { parseVariantAdjustableLength } from './productSubgroups';
 import { getProductCalibrationLocal } from '../utils/spriteCalibration';
+
+function normalizeAssetUrlKey(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed, 'https://lovelook.local');
+    return `${parsed.origin}${parsed.pathname}`.toLowerCase();
+  } catch {
+    return trimmed.split('?')[0].split('#')[0].toLowerCase();
+  }
+}
+
+/**
+ * Returns true if a URL corresponds to a transparent virtual try-on PNG / `Фото_Примерка` asset
+ * so it is strictly excluded from the product card gallery/carousel.
+ */
+export function isTryOnAssetUrl(
+  candidateUrl: string | null | undefined,
+  excludedTryOnUrls: Array<string | null | undefined> = []
+): boolean {
+  const raw = (candidateUrl || '').trim();
+  if (!raw) return true;
+  const candidateKey = normalizeAssetUrlKey(raw);
+
+  for (const ex of excludedTryOnUrls) {
+    const exTrimmed = (ex || '').trim();
+    if (!exTrimmed) continue;
+    if (exTrimmed === raw || normalizeAssetUrlKey(exTrimmed) === candidateKey) {
+      return true;
+    }
+  }
+
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    // keep raw string
+  }
+  const lower = decoded.toLowerCase();
+  return (
+    /\/sprites\//i.test(lower) ||
+    /(?:^|[/_-])(tryon|try-on|sprite|ar_sprite|foto_primerka|photo_primerka)(?:[/_.-]|$)/i.test(lower) ||
+    /_ar_\d+\.png(?:\?|$)/i.test(lower) ||
+    /фото[\s_-]*примерк|фото[\s_-]*примірк/i.test(lower)
+  );
+}
+
+export const MAX_DISPLAY_PHOTOS = 5;
+
+/**
+ * Builds a deduplicated product card gallery array (max 5 display photos) starting with the main photo,
+ * strictly excluding transparent virtual try-on PNGs (`Фото_Примерка` / try-on sprites).
+ */
+export function filterProductGalleryImages(params: {
+  primaryPhotoUrl?: string | null;
+  galleryImages?: Array<string | null | undefined> | null;
+  tryOnUrls?: Array<string | null | undefined>;
+  maxPhotos?: number;
+}): string[] {
+  const excluded = params.tryOnUrls ?? [];
+  const limit = params.maxPhotos ?? MAX_DISPLAY_PHOTOS;
+  const seen = new Set<string>();
+  const result: string[] = [];
+
+  const pushIfValid = (raw: string | null | undefined) => {
+    if (result.length >= limit) return;
+    const trimmed = (raw || '').trim();
+    if (!trimmed) return;
+    if (isTryOnAssetUrl(trimmed, excluded)) return;
+    const key = normalizeAssetUrlKey(trimmed);
+    if (seen.has(key)) return;
+    seen.add(key);
+    result.push(trimmed);
+  };
+
+  pushIfValid(params.primaryPhotoUrl);
+  if (Array.isArray(params.galleryImages)) {
+    for (const img of params.galleryImages) {
+      pushIfValid(img);
+    }
+  }
+
+  // Fallback only if product has zero non-try-on photos at all
+  if (result.length === 0 && params.primaryPhotoUrl?.trim()) {
+    const primaryTrimmed = params.primaryPhotoUrl.trim();
+    if (!isTryOnAssetUrl(primaryTrimmed, excluded)) {
+      result.push(primaryTrimmed);
+    }
+  }
+
+  return result.slice(0, limit);
+}
 
 function resolveCategoryAndGroups(rawCategory: string): {
   category: ProductCategory;
   groupIds: string[];
 } {
   const norm = (rawCategory || '').trim().toLowerCase();
+  const dynamicGroupId = norm ? `cat_${norm}` : '';
+  const withDynamic = (base: string[]) =>
+    dynamicGroupId && !base.includes(dynamicGroupId) ? [...base, dynamicGroupId] : base;
 
   if (
     norm.includes('brooch') ||
     norm.includes('брош') ||
     norm.includes('булавк')
   ) {
-    return { category: 'PENDANTS', groupIds: ['group_brooch'] };
+    return { category: 'PENDANTS', groupIds: withDynamic(['group_brooch']) };
   }
   if (
     norm.includes('earring') ||
@@ -30,17 +126,17 @@ function resolveCategoryAndGroups(rawCategory: string): {
     norm.includes('пусет') ||
     norm.includes('конго')
   ) {
-    return { category: 'EARRINGS', groupIds: ['group_earrings'] };
+    return { category: 'EARRINGS', groupIds: withDynamic(['group_earrings']) };
   }
   if (
     norm.includes('ring') ||
     norm.includes('кольц') ||
     norm.includes('каблуч')
   ) {
-    return { category: 'RINGS', groupIds: ['group_rings'] };
+    return { category: 'RINGS', groupIds: withDynamic(['group_rings']) };
   }
   if (norm.includes('bracelet') || norm.includes('браслет')) {
-    return { category: 'BRACELETS', groupIds: ['group_bracelets'] };
+    return { category: 'BRACELETS', groupIds: withDynamic(['group_bracelets']) };
   }
   if (
     norm.includes('chain') ||
@@ -49,7 +145,7 @@ function resolveCategoryAndGroups(rawCategory: string): {
     norm.includes('колье') ||
     norm.includes('кольє')
   ) {
-    return { category: 'CHAINS', groupIds: ['group_chains'] };
+    return { category: 'CHAINS', groupIds: withDynamic(['group_chains']) };
   }
   if (
     norm.includes('pendant') ||
@@ -57,10 +153,13 @@ function resolveCategoryAndGroups(rawCategory: string): {
     norm.includes('подвес') ||
     norm.includes('підвіс')
   ) {
-    return { category: 'PENDANTS', groupIds: ['group_pendants'] };
+    return { category: 'PENDANTS', groupIds: withDynamic(['group_pendants']) };
   }
 
-  return { category: 'EARRINGS', groupIds: ['group_earrings'] };
+  return {
+    category: 'EARRINGS',
+    groupIds: dynamicGroupId ? [dynamicGroupId] : ['group_earrings'],
+  };
 }
 
 function resolveMetal(coating: string | null): MetalType {
@@ -117,6 +216,25 @@ export function mapSupabaseProductToApp(
     item.weight_g !== null && Number.isFinite(Number(item.weight_g))
       ? Number(item.weight_g)
       : 0;
+  const resolvedBaseLenCm = (() => {
+    if (
+      item.base_length_cm !== undefined &&
+      item.base_length_cm !== null &&
+      Number.isFinite(Number(item.base_length_cm)) &&
+      Number(item.base_length_cm) > 0
+    ) {
+      return Number(item.base_length_cm);
+    }
+    if (category === 'BRACELETS' || category === 'CHAINS') {
+      const fromPrimary =
+        primaryVariant?.base_length_cm ??
+        parseVariantAdjustableLength(primaryVariant?.variant_size).baseCm;
+      if (typeof fromPrimary === 'number' && Number.isFinite(fromPrimary) && fromPrimary > 0) {
+        return fromPrimary;
+      }
+    }
+    return 0;
+  })();
   const insertStoneRu = (item.insert_stone || '').trim();
   const insertStoneUa =
     (item.insert_stone_ua || '').trim() ||
@@ -174,7 +292,12 @@ export function mapSupabaseProductToApp(
       : (localCal?.fitOffsetY ?? 0);
 
   const spriteUrl = item.tryon_sprite_url || '';
-  const photoUrl = item.catalog_image_url || spriteUrl || '';
+  const galleryImages = filterProductGalleryImages({
+    primaryPhotoUrl: item.catalog_image_url,
+    galleryImages: item.gallery_images,
+    tryOnUrls: [spriteUrl, item.tryon_sprite_left_url, item.tryon_sprite_right_url],
+  });
+  const photoUrl = galleryImages[0] || item.catalog_image_url || '';
 
   const baseContract = createDefaultArContract(category, {
     sizeMm: {
@@ -232,10 +355,19 @@ export function mapSupabaseProductToApp(
     nameUa: (item.name_ua || '').trim() || undefined,
     collection: localizedCoating || 'Xuping 18K',
     category,
+    rawCategory: (item.category || '').trim().toLowerCase() || undefined,
+    subgroupSlug: (item.subgroup_slug || '').trim() || undefined,
+    subgroupNameUa: (item.subgroup_name_ua || '').trim() || undefined,
+    subgroupNameRu: (item.subgroup_name_ru || '').trim() || undefined,
+    claspType: (item.clasp_type || '').trim() || undefined,
     priceUah: primaryVariant ? Math.round(primaryVariant.retail_price) : 0,
     defaultMetal: metal,
     availableMetals: [metal],
     gemstone,
+    stoneColors:
+      Array.isArray(item.stone_colors) && item.stone_colors.length > 0
+        ? item.stone_colors
+        : undefined,
     coating: localizedCoating || undefined,
     coatingRu: coatingRu || undefined,
     coatingUa: coatingUa || undefined,
@@ -247,9 +379,9 @@ export function mapSupabaseProductToApp(
     insertStoneUa: insertStoneUa || undefined,
     weightGrams,
     sizes: localizedVariants.map((v) => v.variant_size).filter(Boolean),
-    lengthCm: 0,
+    lengthCm: resolvedBaseLenCm,
     widthMm,
-    heightMm,
+    heightMm: category === 'BRACELETS' || category === 'CHAINS' ? 0 : heightMm,
     description: rawDesc || fallbackDesc,
     descriptionRu: (item.description_ru || '').trim() || undefined,
     descriptionUa: (item.description_ua || '').trim() || undefined,
@@ -260,6 +392,7 @@ export function mapSupabaseProductToApp(
     inStock: variants.length > 0 ? totalAvailable > 0 : true,
     stockCount: totalAvailable,
     photoUrl,
+    galleryImages,
     rating: 4.9,
     reviewsCount: 0,
     groupIds,
@@ -272,5 +405,39 @@ export function mapSupabaseProductToApp(
     baseAngleDeg,
     variants: localizedVariants,
     source: 'supabase',
+    publicationStatus: item.publication_status === 'draft' ? 'draft' : 'published',
+    constructionTypeId: (item.construction_type_id || '').trim() || undefined,
+    constructionTypeUa: (item.construction_type_ua || '').trim() || undefined,
+    constructionTypeRu: (item.construction_type_ru || '').trim() || undefined,
+    fasteningTypeId: (item.fastening_type_id || '').trim() || undefined,
+    fasteningTypeUa: (item.fastening_type_ua || '').trim() || undefined,
+    fasteningTypeRu: (item.fastening_type_ru || '').trim() || undefined,
+    pairConfig: (item.pair_config || '').trim() || undefined,
+    ringSizeMode: (item.ring_size_mode || '').trim() || undefined,
+    ringSizingStandard:
+      item.ring_sizing_standard === 'supplier_table' ? 'supplier_table' : undefined,
+    ringMinDiameterMm:
+      item.ring_min_diameter_mm !== undefined && item.ring_min_diameter_mm !== null && Number.isFinite(Number(item.ring_min_diameter_mm))
+        ? Number(item.ring_min_diameter_mm)
+        : undefined,
+    ringMaxDiameterMm:
+      item.ring_max_diameter_mm !== undefined && item.ring_max_diameter_mm !== null && Number.isFinite(Number(item.ring_max_diameter_mm))
+        ? Number(item.ring_max_diameter_mm)
+        : undefined,
+    lengthAdjustMode: (item.length_adjust_mode || '').trim() || undefined,
+    minLengthCm:
+      item.min_length_cm !== undefined && item.min_length_cm !== null && Number.isFinite(Number(item.min_length_cm))
+        ? Number(item.min_length_cm)
+        : undefined,
+    maxLengthCm:
+      item.max_length_cm !== undefined && item.max_length_cm !== null && Number.isFinite(Number(item.max_length_cm))
+        ? Number(item.max_length_cm)
+        : undefined,
+    fasteningPositionsCm: Array.isArray(item.fastening_positions_cm)
+      ? item.fastening_positions_cm.filter((n) => Number.isFinite(Number(n))).map(Number)
+      : undefined,
+    tryonSpriteLeftUrl: item.tryon_sprite_left_url ?? null,
+    tryonSpriteRightUrl: item.tryon_sprite_right_url ?? null,
+    legacyArExempt: Boolean(item.legacy_ar_exempt === true),
   };
 }

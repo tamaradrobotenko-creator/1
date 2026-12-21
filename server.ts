@@ -9,6 +9,19 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import {
+  checkV9SchemaReady,
+  computeAvailableQty,
+  isV9MigrationMissingError,
+  parseExplicitPublicationStatus,
+  sanitizeDurableHttpUrl,
+  serverComputeArApprovalHash,
+  toFiniteNumOrNull,
+  type TrustedStorageDownloader,
+  V9_STUDIO_CATEGORIES,
+  validateStrictPublishPayload,
+  verifyApprovedArAssetsOnServer,
+} from './src/lib/smartStudioPersistence.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1960,6 +1973,804 @@ async function startServer() {
     }
   });
 
+  // Admin-only self-pickup locations CRUD backed by server-side SUPABASE_SERVICE_ROLE_KEY
+  const PICKUP_UUID_REGEX =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const PICKUP_POINT_COLUMNS =
+    'id, name_ua, name_ru, city_ua, city_ru, address_ua, address_ru, schedule_ua, schedule_ru, phone, is_active, sort_order, created_at';
+
+  const sanitizePickupText = (value: unknown, maxLen: number): string =>
+    String(value ?? '').trim().slice(0, maxLen);
+
+  app.get('/api/admin/pickup-points', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyAdminCaller(req);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({
+          ok: false,
+          missingServiceRoleKey: Boolean(adminSb.missingServiceRoleKey),
+          points: [],
+          error: adminSb.error,
+        });
+        return;
+      }
+
+      const { data, error } = await adminSb.client
+        .from('pickup_points')
+        .select(PICKUP_POINT_COLUMNS)
+        .order('sort_order', { ascending: true })
+        .order('created_at', { ascending: true });
+
+      if (error) {
+        if (isSupabaseMissingTableError(error)) {
+          res.json({ ok: true, points: [], tableMissing: true });
+          return;
+        }
+        res.status(500).json({
+          ok: false,
+          points: [],
+          error: formatSupabaseRolesError(
+            error,
+            'Не удалось загрузить точки самовывоза из Supabase.'
+          ),
+        });
+        return;
+      }
+
+      res.json({ ok: true, points: data ?? [], tableMissing: false });
+    } catch (err) {
+      console.error('[GET /api/admin/pickup-points]', err);
+      res.status(500).json({
+        ok: false,
+        points: [],
+        error: 'Ошибка сервера при загрузке точек самовывоза.',
+      });
+    }
+  });
+
+  app.post('/api/admin/pickup-points', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyAdminCaller(req);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({
+          ok: false,
+          missingServiceRoleKey: Boolean(adminSb.missingServiceRoleKey),
+          error: adminSb.error,
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as Record<string, unknown>;
+      const nameUa = sanitizePickupText(body.name_ua, 140);
+      const nameRu = sanitizePickupText(body.name_ru, 140) || nameUa;
+      const cityUa = sanitizePickupText(body.city_ua, 100);
+      const cityRu = sanitizePickupText(body.city_ru, 100) || cityUa;
+      const addressUa = sanitizePickupText(body.address_ua, 240);
+      const addressRu = sanitizePickupText(body.address_ru, 240) || addressUa;
+      const scheduleUa = sanitizePickupText(body.schedule_ua, 180) || null;
+      const scheduleRu = sanitizePickupText(body.schedule_ru, 180) || null;
+      const phone = sanitizePickupText(body.phone, 120) || null;
+      const isActive = body.is_active !== false;
+      const parsedSort = Number(body.sort_order ?? 0);
+      const sortOrder = Number.isFinite(parsedSort)
+        ? Math.max(-9999, Math.min(9999, Math.round(parsedSort)))
+        : 0;
+
+      if ((!nameUa && !nameRu) || (!cityUa && !cityRu) || (!addressUa && !addressRu)) {
+        res.status(400).json({
+          ok: false,
+          error: 'Заполните название, город и улицу/адрес точки самовывоза.',
+        });
+        return;
+      }
+
+      const { data, error } = await adminSb.client
+        .from('pickup_points')
+        .insert({
+          name_ua: nameUa || nameRu,
+          name_ru: nameRu || nameUa,
+          city_ua: cityUa || cityRu,
+          city_ru: cityRu || cityUa,
+          address_ua: addressUa || addressRu,
+          address_ru: addressRu || addressUa,
+          schedule_ua: scheduleUa,
+          schedule_ru: scheduleRu,
+          phone,
+          is_active: isActive,
+          sort_order: sortOrder,
+        })
+        .select(PICKUP_POINT_COLUMNS)
+        .single();
+
+      if (error) {
+        const missing = isSupabaseMissingTableError(error);
+        res.status(missing ? 400 : 500).json({
+          ok: false,
+          tableMissing: missing,
+          error: missing
+            ? 'Таблица pickup_points ещё не создана. Выполните SQL-миграцию в Supabase.'
+            : formatSupabaseRolesError(error, 'Не удалось добавить точку самовывоза.'),
+        });
+        return;
+      }
+
+      res.json({ ok: true, point: data });
+    } catch (err) {
+      console.error('[POST /api/admin/pickup-points]', err);
+      res.status(500).json({
+        ok: false,
+        error: 'Ошибка сервера при создании точки самовывоза.',
+      });
+    }
+  });
+
+  app.patch('/api/admin/pickup-points/:id', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyAdminCaller(req);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+
+      const pointId = String(req.params.id || '').trim();
+      if (!PICKUP_UUID_REGEX.test(pointId)) {
+        res.status(400).json({ ok: false, error: 'Некорректный ID точки самовывоза.' });
+        return;
+      }
+
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({
+          ok: false,
+          missingServiceRoleKey: Boolean(adminSb.missingServiceRoleKey),
+          error: adminSb.error,
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as Record<string, unknown>;
+      const patch: Record<string, unknown> = {};
+
+      if (body.name_ua !== undefined) {
+        const val = sanitizePickupText(body.name_ua, 140);
+        if (!val) {
+          res.status(400).json({ ok: false, error: 'Название (UA) не может быть пустым.' });
+          return;
+        }
+        patch.name_ua = val;
+      }
+      if (body.name_ru !== undefined) {
+        const val = sanitizePickupText(body.name_ru, 140);
+        if (!val) {
+          res.status(400).json({ ok: false, error: 'Название (RU) не может быть пустым.' });
+          return;
+        }
+        patch.name_ru = val;
+      }
+      if (body.city_ua !== undefined) {
+        const val = sanitizePickupText(body.city_ua, 100);
+        if (!val) {
+          res.status(400).json({ ok: false, error: 'Город (UA) не может быть пустым.' });
+          return;
+        }
+        patch.city_ua = val;
+      }
+      if (body.city_ru !== undefined) {
+        const val = sanitizePickupText(body.city_ru, 100);
+        if (!val) {
+          res.status(400).json({ ok: false, error: 'Город (RU) не может быть пустым.' });
+          return;
+        }
+        patch.city_ru = val;
+      }
+      if (body.address_ua !== undefined) {
+        const val = sanitizePickupText(body.address_ua, 240);
+        if (!val) {
+          res.status(400).json({ ok: false, error: 'Адрес (UA) не может быть пустым.' });
+          return;
+        }
+        patch.address_ua = val;
+      }
+      if (body.address_ru !== undefined) {
+        const val = sanitizePickupText(body.address_ru, 240);
+        if (!val) {
+          res.status(400).json({ ok: false, error: 'Адрес (RU) не может быть пустым.' });
+          return;
+        }
+        patch.address_ru = val;
+      }
+      if (body.schedule_ua !== undefined) {
+        patch.schedule_ua = sanitizePickupText(body.schedule_ua, 180) || null;
+      }
+      if (body.schedule_ru !== undefined) {
+        patch.schedule_ru = sanitizePickupText(body.schedule_ru, 180) || null;
+      }
+      if (body.phone !== undefined) {
+        patch.phone = sanitizePickupText(body.phone, 120) || null;
+      }
+      if (body.is_active !== undefined) {
+        patch.is_active = Boolean(body.is_active);
+      }
+      if (body.sort_order !== undefined) {
+        const parsedSort = Number(body.sort_order);
+        patch.sort_order = Number.isFinite(parsedSort)
+          ? Math.max(-9999, Math.min(9999, Math.round(parsedSort)))
+          : 0;
+      }
+
+      if (Object.keys(patch).length === 0) {
+        res.status(400).json({ ok: false, error: 'Нет полей для обновления.' });
+        return;
+      }
+
+      const { data, error } = await adminSb.client
+        .from('pickup_points')
+        .update(patch)
+        .eq('id', pointId)
+        .select(PICKUP_POINT_COLUMNS)
+        .single();
+
+      if (error) {
+        res.status(500).json({
+          ok: false,
+          error: formatSupabaseRolesError(error, 'Не удалось обновить точку самовывоза.'),
+        });
+        return;
+      }
+
+      res.json({ ok: true, point: data });
+    } catch (err) {
+      console.error('[PATCH /api/admin/pickup-points/:id]', err);
+      res.status(500).json({
+        ok: false,
+        error: 'Ошибка сервера при обновлении точки самовывоза.',
+      });
+    }
+  });
+
+  app.delete('/api/admin/pickup-points/:id', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyAdminCaller(req);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+
+      const pointId = String(req.params.id || '').trim();
+      if (!PICKUP_UUID_REGEX.test(pointId)) {
+        res.status(400).json({ ok: false, error: 'Некорректный ID точки самовывоза.' });
+        return;
+      }
+
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({
+          ok: false,
+          missingServiceRoleKey: Boolean(adminSb.missingServiceRoleKey),
+          error: adminSb.error,
+        });
+        return;
+      }
+
+      const { error } = await adminSb.client
+        .from('pickup_points')
+        .delete()
+        .eq('id', pointId);
+
+      if (error) {
+        res.status(500).json({
+          ok: false,
+          error: formatSupabaseRolesError(error, 'Не удалось удалить точку самовывоза.'),
+        });
+        return;
+      }
+
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[DELETE /api/admin/pickup-points/:id]', err);
+      res.status(500).json({
+        ok: false,
+        error: 'Ошибка сервера при удалении точки самовывоза.',
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Admin Taxonomy CRUD (Categories, Sub-groups, Stone Colors)
+  // ---------------------------------------------------------------------------
+  const TAXONOMY_SLUG_REGEX = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+  const TAXONOMY_HEX_REGEX = /^#[0-9a-fA-F]{6}$/;
+  const ALLOWED_AR_CATEGORIES = new Set([
+    'EARRINGS',
+    'RINGS',
+    'BRACELETS',
+    'CHAINS',
+    'PENDANTS',
+  ]);
+
+  const sanitizeTaxonomyText = (val: unknown, maxLen = 120): string =>
+    String(val ?? '').trim().slice(0, maxLen);
+
+  const sanitizeTaxonomySlug = (val: unknown): string =>
+    String(val ?? '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 64);
+
+  app.get('/api/admin/taxonomy', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyAdminCaller(req);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({
+          ok: false,
+          missingServiceRoleKey: Boolean(adminSb.missingServiceRoleKey),
+          error: adminSb.error,
+        });
+        return;
+      }
+
+      const [catsRes, subsRes, colorsRes] = await Promise.all([
+        adminSb.client
+          .from('catalog_categories')
+          .select('id, slug, name_ua, name_ru, ar_category, visible, sort_order, created_at')
+          .order('sort_order', { ascending: true }),
+        adminSb.client
+          .from('product_subgroups')
+          .select('id, category, slug, name_ua, name_ru, created_at')
+          .order('category', { ascending: true }),
+        adminSb.client
+          .from('stone_colors')
+          .select('id, slug, name_ua, name_ru, hex_color, is_no_stone, sort_order, created_at')
+          .order('sort_order', { ascending: true }),
+      ]);
+
+      const missingTables =
+        (catsRes.error && isSupabaseMissingTableError(catsRes.error)) ||
+        (colorsRes.error && isSupabaseMissingTableError(colorsRes.error));
+
+      res.json({
+        ok: true,
+        missingTables: Boolean(missingTables),
+        categories: Array.isArray(catsRes.data) ? catsRes.data : [],
+        subgroups: Array.isArray(subsRes.data) ? subsRes.data : [],
+        stoneColors: Array.isArray(colorsRes.data) ? colorsRes.data : [],
+      });
+    } catch (err) {
+      console.error('[GET /api/admin/taxonomy]', err);
+      res.status(500).json({ ok: false, error: 'Ошибка загрузки справочников.' });
+    }
+  });
+
+  app.post('/api/admin/taxonomy/categories', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyAdminCaller(req);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({ ok: false, error: adminSb.error });
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const slug = sanitizeTaxonomySlug(body.slug);
+      const name_ua = sanitizeTaxonomyText(body.name_ua, 100);
+      const name_ru = sanitizeTaxonomyText(body.name_ru, 100) || name_ua;
+      const rawAr = String(body.ar_category ?? '').trim().toUpperCase();
+      const ar_category = ALLOWED_AR_CATEGORIES.has(rawAr) ? rawAr : null;
+      const visible = body.visible !== false;
+      const sort_order = Number.isFinite(Number(body.sort_order))
+        ? Math.max(-9999, Math.min(99999, Math.round(Number(body.sort_order))))
+        : 0;
+
+      if (!TAXONOMY_SLUG_REGEX.test(slug) || !name_ua) {
+        res.status(400).json({ ok: false, error: 'Некорректные данные категории.' });
+        return;
+      }
+
+      const { data, error } = await adminSb.client
+        .from('catalog_categories')
+        .upsert({ slug, name_ua, name_ru, ar_category, visible, sort_order }, { onConflict: 'slug' })
+        .select('id, slug, name_ua, name_ru, ar_category, visible, sort_order, created_at')
+        .single();
+
+      if (error) {
+        res.status(500).json({ ok: false, error: formatSupabaseRolesError(error, 'Не удалось сохранить категорию.') });
+        return;
+      }
+      res.json({ ok: true, item: data });
+    } catch (err) {
+      console.error('[POST /api/admin/taxonomy/categories]', err);
+      res.status(500).json({ ok: false, error: 'Ошибка сохранения категории.' });
+    }
+  });
+
+  app.patch('/api/admin/taxonomy/categories/:id', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyAdminCaller(req);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+      const id = String(req.params.id || '').trim();
+      if (!PICKUP_UUID_REGEX.test(id)) {
+        res.status(400).json({ ok: false, error: 'Некорректный ID категории.' });
+        return;
+      }
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({ ok: false, error: adminSb.error });
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const patch: Record<string, unknown> = {};
+      if (typeof body.slug === 'string') {
+        const slug = sanitizeTaxonomySlug(body.slug);
+        if (!TAXONOMY_SLUG_REGEX.test(slug)) {
+          res.status(400).json({ ok: false, error: 'Некорректный slug категории.' });
+          return;
+        }
+        patch.slug = slug;
+      }
+      if (typeof body.name_ua === 'string' && body.name_ua.trim()) {
+        patch.name_ua = sanitizeTaxonomyText(body.name_ua, 100);
+      }
+      if (typeof body.name_ru === 'string' && body.name_ru.trim()) {
+        patch.name_ru = sanitizeTaxonomyText(body.name_ru, 100);
+      }
+      if ('ar_category' in body) {
+        const rawAr = String(body.ar_category ?? '').trim().toUpperCase();
+        patch.ar_category = ALLOWED_AR_CATEGORIES.has(rawAr) ? rawAr : null;
+      }
+      if (typeof body.visible === 'boolean') {
+        patch.visible = body.visible;
+      }
+      if (body.sort_order !== undefined && Number.isFinite(Number(body.sort_order))) {
+        patch.sort_order = Math.max(-9999, Math.min(99999, Math.round(Number(body.sort_order))));
+      }
+
+      const { data, error } = await adminSb.client
+        .from('catalog_categories')
+        .update(patch)
+        .eq('id', id)
+        .select('id, slug, name_ua, name_ru, ar_category, visible, sort_order, created_at')
+        .single();
+
+      if (error) {
+        res.status(500).json({ ok: false, error: formatSupabaseRolesError(error, 'Не удалось обновить категорию.') });
+        return;
+      }
+      res.json({ ok: true, item: data });
+    } catch (err) {
+      console.error('[PATCH /api/admin/taxonomy/categories/:id]', err);
+      res.status(500).json({ ok: false, error: 'Ошибка обновления категории.' });
+    }
+  });
+
+  app.delete('/api/admin/taxonomy/categories/:id', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyAdminCaller(req);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+      const idOrSlug = String(req.params.id || '').trim();
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({ ok: false, error: adminSb.error });
+        return;
+      }
+      const query = PICKUP_UUID_REGEX.test(idOrSlug)
+        ? adminSb.client.from('catalog_categories').delete().eq('id', idOrSlug)
+        : TAXONOMY_SLUG_REGEX.test(idOrSlug)
+          ? adminSb.client.from('catalog_categories').delete().eq('slug', idOrSlug)
+          : null;
+      if (!query) {
+        res.status(400).json({ ok: false, error: 'Некорректный идентификатор категории.' });
+        return;
+      }
+      const { error } = await query;
+      if (error) {
+        res.status(500).json({ ok: false, error: formatSupabaseRolesError(error, 'Не удалось удалить категорию.') });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[DELETE /api/admin/taxonomy/categories/:id]', err);
+      res.status(500).json({ ok: false, error: 'Ошибка удаления категории.' });
+    }
+  });
+
+  app.post('/api/admin/taxonomy/subgroups', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyAdminCaller(req);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({ ok: false, error: adminSb.error });
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const category = sanitizeTaxonomySlug(body.category);
+      const slug = sanitizeTaxonomySlug(body.slug);
+      const name_ua = sanitizeTaxonomyText(body.name_ua, 100);
+      const name_ru = sanitizeTaxonomyText(body.name_ru, 100) || name_ua;
+
+      if (!TAXONOMY_SLUG_REGEX.test(category) || !TAXONOMY_SLUG_REGEX.test(slug) || !name_ua) {
+        res.status(400).json({ ok: false, error: 'Некорректные данные подгруппы.' });
+        return;
+      }
+
+      const { data, error } = await adminSb.client
+        .from('product_subgroups')
+        .upsert({ category, slug, name_ua, name_ru }, { onConflict: 'category,slug' })
+        .select('id, category, slug, name_ua, name_ru')
+        .single();
+
+      if (error) {
+        res.status(500).json({ ok: false, error: formatSupabaseRolesError(error, 'Не удалось сохранить подгруппу.') });
+        return;
+      }
+      res.json({ ok: true, item: data });
+    } catch (err) {
+      console.error('[POST /api/admin/taxonomy/subgroups]', err);
+      res.status(500).json({ ok: false, error: 'Ошибка сохранения подгруппы.' });
+    }
+  });
+
+  app.patch('/api/admin/taxonomy/subgroups/:id', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyAdminCaller(req);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+      const id = String(req.params.id || '').trim();
+      if (!PICKUP_UUID_REGEX.test(id)) {
+        res.status(400).json({ ok: false, error: 'Некорректный ID подгруппы.' });
+        return;
+      }
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({ ok: false, error: adminSb.error });
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const patch: Record<string, unknown> = {};
+      if (typeof body.category === 'string') {
+        const cat = sanitizeTaxonomySlug(body.category);
+        if (TAXONOMY_SLUG_REGEX.test(cat)) patch.category = cat;
+      }
+      if (typeof body.slug === 'string') {
+        const slug = sanitizeTaxonomySlug(body.slug);
+        if (TAXONOMY_SLUG_REGEX.test(slug)) patch.slug = slug;
+      }
+      if (typeof body.name_ua === 'string' && body.name_ua.trim()) {
+        patch.name_ua = sanitizeTaxonomyText(body.name_ua, 100);
+      }
+      if (typeof body.name_ru === 'string' && body.name_ru.trim()) {
+        patch.name_ru = sanitizeTaxonomyText(body.name_ru, 100);
+      }
+
+      const { data, error } = await adminSb.client
+        .from('product_subgroups')
+        .update(patch)
+        .eq('id', id)
+        .select('id, category, slug, name_ua, name_ru')
+        .single();
+
+      if (error) {
+        res.status(500).json({ ok: false, error: formatSupabaseRolesError(error, 'Не удалось обновить подгруппу.') });
+        return;
+      }
+      res.json({ ok: true, item: data });
+    } catch (err) {
+      console.error('[PATCH /api/admin/taxonomy/subgroups/:id]', err);
+      res.status(500).json({ ok: false, error: 'Ошибка обновления подгруппы.' });
+    }
+  });
+
+  app.delete('/api/admin/taxonomy/subgroups/:id', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyAdminCaller(req);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+      const rawId = String(req.params.id || '').trim();
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({ ok: false, error: adminSb.error });
+        return;
+      }
+      let query;
+      if (PICKUP_UUID_REGEX.test(rawId)) {
+        query = adminSb.client.from('product_subgroups').delete().eq('id', rawId);
+      } else if (rawId.includes('__')) {
+        const [cat, slug] = rawId.split('__');
+        if (!TAXONOMY_SLUG_REGEX.test(cat) || !TAXONOMY_SLUG_REGEX.test(slug)) {
+          res.status(400).json({ ok: false, error: 'Некорректный идентификатор подгруппы.' });
+          return;
+        }
+        query = adminSb.client
+          .from('product_subgroups')
+          .delete()
+          .eq('category', cat)
+          .eq('slug', slug);
+      } else {
+        res.status(400).json({ ok: false, error: 'Некорректный идентификатор подгруппы.' });
+        return;
+      }
+      const { error } = await query;
+      if (error) {
+        res.status(500).json({ ok: false, error: formatSupabaseRolesError(error, 'Не удалось удалить подгруппу.') });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[DELETE /api/admin/taxonomy/subgroups/:id]', err);
+      res.status(500).json({ ok: false, error: 'Ошибка удаления подгруппы.' });
+    }
+  });
+
+  app.post('/api/admin/taxonomy/stone-colors', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyAdminCaller(req);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({ ok: false, error: adminSb.error });
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const is_no_stone = Boolean(body.is_no_stone) || String(body.slug || '') === 'no-stone';
+      const slug = is_no_stone ? 'no-stone' : sanitizeTaxonomySlug(body.slug);
+      const name_ua = sanitizeTaxonomyText(body.name_ua, 80);
+      const name_ru = sanitizeTaxonomyText(body.name_ru, 80) || name_ua;
+      const rawHex = String(body.hex_color ?? '').trim();
+      const hex_color = !is_no_stone && TAXONOMY_HEX_REGEX.test(rawHex) ? rawHex : null;
+      const sort_order = Number.isFinite(Number(body.sort_order))
+        ? Math.max(-9999, Math.min(99999, Math.round(Number(body.sort_order))))
+        : 50;
+
+      if (!TAXONOMY_SLUG_REGEX.test(slug) || !name_ua) {
+        res.status(400).json({ ok: false, error: 'Некорректные данные цвета камня.' });
+        return;
+      }
+
+      const { data, error } = await adminSb.client
+        .from('stone_colors')
+        .upsert({ slug, name_ua, name_ru, hex_color, is_no_stone, sort_order }, { onConflict: 'slug' })
+        .select('id, slug, name_ua, name_ru, hex_color, is_no_stone, sort_order, created_at')
+        .single();
+
+      if (error) {
+        res.status(500).json({ ok: false, error: formatSupabaseRolesError(error, 'Не удалось сохранить цвет камня.') });
+        return;
+      }
+      res.json({ ok: true, item: data });
+    } catch (err) {
+      console.error('[POST /api/admin/taxonomy/stone-colors]', err);
+      res.status(500).json({ ok: false, error: 'Ошибка сохранения цвета камня.' });
+    }
+  });
+
+  app.patch('/api/admin/taxonomy/stone-colors/:id', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyAdminCaller(req);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+      const id = String(req.params.id || '').trim();
+      if (!PICKUP_UUID_REGEX.test(id)) {
+        res.status(400).json({ ok: false, error: 'Некорректный ID цвета камня.' });
+        return;
+      }
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({ ok: false, error: adminSb.error });
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const patch: Record<string, unknown> = {};
+      if (typeof body.name_ua === 'string' && body.name_ua.trim()) {
+        patch.name_ua = sanitizeTaxonomyText(body.name_ua, 80);
+      }
+      if (typeof body.name_ru === 'string' && body.name_ru.trim()) {
+        patch.name_ru = sanitizeTaxonomyText(body.name_ru, 80);
+      }
+      if ('hex_color' in body) {
+        const rawHex = String(body.hex_color ?? '').trim();
+        patch.hex_color = TAXONOMY_HEX_REGEX.test(rawHex) ? rawHex : null;
+      }
+      if (body.sort_order !== undefined && Number.isFinite(Number(body.sort_order))) {
+        patch.sort_order = Math.max(-9999, Math.min(99999, Math.round(Number(body.sort_order))));
+      }
+
+      const { data, error } = await adminSb.client
+        .from('stone_colors')
+        .update(patch)
+        .eq('id', id)
+        .select('id, slug, name_ua, name_ru, hex_color, is_no_stone, sort_order, created_at')
+        .single();
+
+      if (error) {
+        res.status(500).json({ ok: false, error: formatSupabaseRolesError(error, 'Не удалось обновить цвет камня.') });
+        return;
+      }
+      res.json({ ok: true, item: data });
+    } catch (err) {
+      console.error('[PATCH /api/admin/taxonomy/stone-colors/:id]', err);
+      res.status(500).json({ ok: false, error: 'Ошибка обновления цвета камня.' });
+    }
+  });
+
+  app.delete('/api/admin/taxonomy/stone-colors/:id', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyAdminCaller(req);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+      const idOrSlug = String(req.params.id || '').trim();
+      if (idOrSlug === 'no-stone') {
+        res.status(400).json({ ok: false, error: 'Нельзя удалить базовый вариант «Без камня».' });
+        return;
+      }
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({ ok: false, error: adminSb.error });
+        return;
+      }
+      const query = PICKUP_UUID_REGEX.test(idOrSlug)
+        ? adminSb.client.from('stone_colors').delete().eq('id', idOrSlug).eq('is_no_stone', false)
+        : TAXONOMY_SLUG_REGEX.test(idOrSlug)
+          ? adminSb.client.from('stone_colors').delete().eq('slug', idOrSlug).eq('is_no_stone', false)
+          : null;
+      if (!query) {
+        res.status(400).json({ ok: false, error: 'Некорректный идентификатор цвета камня.' });
+        return;
+      }
+      const { error } = await query;
+      if (error) {
+        res.status(500).json({ ok: false, error: formatSupabaseRolesError(error, 'Не удалось удалить цвет камня.') });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[DELETE /api/admin/taxonomy/stone-colors/:id]', err);
+      res.status(500).json({ ok: false, error: 'Ошибка удаления цвета камня.' });
+    }
+  });
+
   // Safe CORS-enabled raster image proxy so client-side single-earring splitting never fails on external URLs
   app.get('/api/sprite-proxy', async (req: Request, res: Response) => {
     try {
@@ -2921,6 +3732,19 @@ async function startServer() {
       };
 
       const rawCategory = String(body.category || 'chain').trim().toLowerCase();
+      if (
+        rawCategory === 'bracelet' ||
+        rawCategory === 'anklet' ||
+        rawCategory === 'cuff'
+      ) {
+        res.status(422).json({
+          ok: false,
+          blockedByFidelityPolicy: true,
+          error:
+            'Для браслетов AI-перерисовка отключена ради 100% сохранения оригинального дизайна украшения. Используйте неразрушающее удаление фона с оригинального фото.',
+        });
+        return;
+      }
       const category = (ALLOWED_CATEGORIES as readonly string[]).includes(rawCategory)
         ? rawCategory
         : 'chain';
@@ -3123,6 +3947,8 @@ async function startServer() {
         modelUsed: PRIMARY_SPRITE_MODEL,
         category,
         promptUsed: resolvedPrompt,
+        spriteBase64: generatedImageData,
+        mimeType: generatedImageMime,
         generatedImage: {
           mimeType: generatedImageMime,
           data: generatedImageData,
@@ -3140,6 +3966,1384 @@ async function startServer() {
         error:
           'AI-изоляция временно недоступна. Загрузите готовый PNG без фона или фото украшения на чистом белом фоне вручную.',
       });
+    }
+  });
+
+  // ── Smart Product Studio V9.1 API routes ───────────────────────────────────
+  const V9_DICT_KINDS = new Set([
+    'construction',
+    'material',
+    'coating',
+    'stone',
+    'color',
+    'clasp',
+    'fastening',
+  ]);
+
+  const sanitizeSafeHttpUrl = (raw: unknown): string | null => {
+    const val = String(raw || '').trim();
+    if (!val) return null;
+    if (val.startsWith('/') && !val.startsWith('//')) return val.slice(0, 1024);
+    return sanitizeDurableHttpUrl(val);
+  };
+
+  app.get('/api/admin/dictionaries', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyStaffCaller(req, false);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({
+          ok: false,
+          missingServiceRoleKey: Boolean(adminSb.missingServiceRoleKey),
+          error: adminSb.error,
+        });
+        return;
+      }
+      const kind = String(req.query.kind || '').trim();
+      let query = adminSb.client
+        .from('product_dictionaries')
+        .select('*')
+        .order('sort_order', { ascending: true })
+        .order('created_at', { ascending: true });
+      if (kind && V9_DICT_KINDS.has(kind)) {
+        query = query.eq('dict_kind', kind);
+      }
+      const { data, error } = await query;
+      if (error) {
+        if (isSupabaseMissingTableError(error)) {
+          res.json({ ok: true, missingTable: true, items: [] });
+          return;
+        }
+        res.status(500).json({ ok: false, error: error.message });
+        return;
+      }
+      res.json({ ok: true, missingTable: false, items: Array.isArray(data) ? data : [] });
+    } catch (err) {
+      console.error('[GET /api/admin/dictionaries]', err);
+      res.status(500).json({ ok: false, error: 'Ошибка загрузки справочника.' });
+    }
+  });
+
+  app.post('/api/admin/dictionaries', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyStaffCaller(req, false);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({ ok: false, error: adminSb.error });
+        return;
+      }
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const dictKind = String(body.dict_kind || body.dictKind || body.kind || '').trim();
+      const nameUa = String(body.name_ua || body.nameUa || '').trim().slice(0, 140);
+      const nameRu = String(body.name_ru || body.nameRu || '').trim().slice(0, 140);
+      if (!V9_DICT_KINDS.has(dictKind)) {
+        res.status(400).json({ ok: false, error: 'Недопустимый тип справочника.' });
+        return;
+      }
+      if (!nameUa || !nameRu) {
+        res.status(400).json({ ok: false, error: 'Заполните название на UA и RU.' });
+        return;
+      }
+
+      const rawCode = String(body.internal_code || body.internalCode || body.slug || `${dictKind}_${nameUa}`)
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 64);
+      const internalCode = rawCode || `${dictKind}_${Date.now().toString(36)}`;
+      const rawCats = Array.isArray(body.categories)
+        ? body.categories
+        : Array.isArray(body.categorySlugs)
+          ? body.categorySlugs
+          : [];
+      const categories = rawCats
+        .map((s) => String(s || '').trim().toLowerCase())
+        .filter((s) => V9_STUDIO_CATEGORIES.has(s));
+
+      const existing = await adminSb.client
+        .from('product_dictionaries')
+        .select('id, internal_code, name_ua, name_ru, status')
+        .eq('dict_kind', dictKind);
+      if (existing.error) {
+        if (isSupabaseMissingTableError(existing.error)) {
+          res.status(503).json({
+            ok: false,
+            missingTable: true,
+            error: 'Таблица product_dictionaries ещё не создана. Выполните SQL-миграцию.',
+          });
+          return;
+        }
+        res.status(500).json({ ok: false, error: existing.error.message });
+        return;
+      }
+      const dup = (existing.data || []).find(
+        (d: { internal_code?: string; name_ua?: string; name_ru?: string; status?: string }) =>
+          d.status !== 'archived' &&
+          (String(d.internal_code || '').toLowerCase() === internalCode ||
+            String(d.name_ua || '').trim().toLowerCase() === nameUa.toLowerCase() ||
+            String(d.name_ru || '').trim().toLowerCase() === nameRu.toLowerCase())
+      );
+      if (dup) {
+        res.status(409).json({ ok: false, error: 'Такая запись уже существует в справочнике.' });
+        return;
+      }
+
+      const row = {
+        dict_kind: dictKind,
+        internal_code: internalCode,
+        name_ua: nameUa,
+        name_ru: nameRu,
+        desc_ua: String(body.desc_ua ?? body.descUa ?? '').trim().slice(0, 500) || null,
+        desc_ru: String(body.desc_ru ?? body.descRu ?? '').trim().slice(0, 500) || null,
+        reference_image_url: sanitizeSafeHttpUrl(body.reference_image_url ?? body.referenceImageUrl),
+        hex_color: typeof (body.hex_color ?? body.hexColor) === 'string'
+          ? String(body.hex_color ?? body.hexColor).trim().slice(0, 20)
+          : null,
+        categories,
+        status: body.status === 'archived' ? 'archived' : 'active',
+        sort_order: Number.isFinite(Number(body.sort_order ?? body.sortOrder))
+          ? Number(body.sort_order ?? body.sortOrder)
+          : 100,
+      };
+
+      const { data, error } = await adminSb.client
+        .from('product_dictionaries')
+        .insert(row)
+        .select('*')
+        .single();
+      if (error) {
+        res.status(error.code === '23505' ? 409 : 500).json({ ok: false, error: error.message });
+        return;
+      }
+      res.status(201).json({ ok: true, item: data });
+    } catch (err) {
+      console.error('[POST /api/admin/dictionaries]', err);
+      res.status(500).json({ ok: false, error: 'Ошибка сохранения справочника.' });
+    }
+  });
+
+  app.patch('/api/admin/dictionaries/:id', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyStaffCaller(req, false);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({ ok: false, error: adminSb.error });
+        return;
+      }
+      const id = String(req.params.id || '').trim();
+      if (!id) {
+        res.status(400).json({ ok: false, error: 'Не указан ID.' });
+        return;
+      }
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+      const nameUa = body.name_ua ?? body.nameUa;
+      const nameRu = body.name_ru ?? body.nameRu;
+      const descUa = body.desc_ua ?? body.descUa;
+      const descRu = body.desc_ru ?? body.descRu;
+      if (typeof nameUa === 'string' && nameUa.trim()) patch.name_ua = nameUa.trim().slice(0, 140);
+      if (typeof nameRu === 'string' && nameRu.trim()) patch.name_ru = nameRu.trim().slice(0, 140);
+      if (typeof descUa === 'string') patch.desc_ua = descUa.trim().slice(0, 500) || null;
+      if (typeof descRu === 'string') patch.desc_ru = descRu.trim().slice(0, 500) || null;
+      if ('reference_image_url' in body || 'referenceImageUrl' in body) {
+        patch.reference_image_url = sanitizeSafeHttpUrl(body.reference_image_url ?? body.referenceImageUrl);
+      }
+      if ('hex_color' in body || 'hexColor' in body) {
+        const hx = String(body.hex_color ?? body.hexColor ?? '').trim().slice(0, 20);
+        patch.hex_color = hx || null;
+      }
+      if (Array.isArray(body.categories)) {
+        patch.categories = body.categories
+          .map((s) => String(s || '').trim().toLowerCase())
+          .filter((s) => V9_STUDIO_CATEGORIES.has(s));
+      }
+      if (body.status === 'active' || body.status === 'archived') {
+        patch.status = body.status;
+      }
+
+      const { data, error } = await adminSb.client
+        .from('product_dictionaries')
+        .update(patch)
+        .eq('id', id)
+        .select('*')
+        .single();
+      if (error) {
+        if (isSupabaseMissingTableError(error)) {
+          res.status(503).json({ ok: false, missingTable: true, error: 'Выполните SQL-миграцию product_dictionaries.' });
+          return;
+        }
+        res.status(500).json({ ok: false, error: error.message });
+        return;
+      }
+      res.json({ ok: true, item: data });
+    } catch (err) {
+      console.error('[PATCH /api/admin/dictionaries/:id]', err);
+      res.status(500).json({ ok: false, error: 'Ошибка обновления записи.' });
+    }
+  });
+
+  app.post('/api/admin/dictionaries/:id/archive', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyStaffCaller(req, false);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({ ok: false, error: adminSb.error });
+        return;
+      }
+      const id = String(req.params.id || '').trim();
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { status?: unknown; archived?: unknown };
+      const nextStatus =
+        body.status === 'active' || body.archived === false ? 'active' : 'archived';
+      const { data, error } = await adminSb.client
+        .from('product_dictionaries')
+        .update({ status: nextStatus, updated_at: new Date().toISOString() })
+        .eq('id', id)
+        .select('*')
+        .single();
+      if (error) {
+        res.status(isSupabaseMissingTableError(error) ? 503 : 500).json({ ok: false, error: error.message });
+        return;
+      }
+      res.json({ ok: true, item: data });
+    } catch (err) {
+      console.error('[POST /api/admin/dictionaries/:id/archive]', err);
+      res.status(500).json({ ok: false, error: 'Ошибка архивации записи.' });
+    }
+  });
+
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  const getAllowedArStorageBuckets = (): string[] => {
+    const envBucket = String(process.env.SUPABASE_MEDIA_BUCKET || '').trim();
+    return Array.from(new Set(['jewelry-media', ...(envBucket ? [envBucket] : [])]));
+  };
+
+  const createTrustedStorageDownloader = (
+    client: SupabaseClient
+  ): TrustedStorageDownloader => {
+    return async (bucket: string, objectPath: string) => {
+      try {
+        const { data, error } = await client.storage.from(bucket).download(objectPath);
+        if (error || !data) {
+          return { ok: false, error: error?.message || 'Storage object not found' };
+        }
+        const buf = await data.arrayBuffer();
+        return { ok: true, bytes: new Uint8Array(buf) };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Storage download failed',
+        };
+      }
+    };
+  };
+
+  app.post('/api/admin/products/validate-publish', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyStaffCaller(req, false);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({
+          ok: false,
+          error: adminSb.error,
+          issues: [],
+          computedArHash: serverComputeArApprovalHash(body),
+        });
+        return;
+      }
+
+      // Authoritatively look up legacy_ar_exempt from DB (NEVER accept from client payload)
+      let isServerLegacyArExempt = false;
+      const pid = String(body.productId || '').trim();
+      if (pid && UUID_RE.test(pid)) {
+        const legacyLookup = await adminSb.client
+          .from('products')
+          .select('legacy_ar_exempt')
+          .eq('id', pid)
+          .maybeSingle();
+        if (!legacyLookup.error && legacyLookup.data) {
+          isServerLegacyArExempt = Boolean((legacyLookup.data as Record<string, unknown>).legacy_ar_exempt === true);
+        }
+      }
+
+      const attemptingApprovedAr = String(body.arApprovalStatus || '').trim() === 'approved';
+      const allowLegacyArExempt = isServerLegacyArExempt && !attemptingApprovedAr;
+
+      const baseValidation = validateStrictPublishPayload(body, { allowLegacyArExempt });
+      if (!baseValidation.ok) {
+        res.json({
+          ...baseValidation,
+          legacyArExempt: isServerLegacyArExempt,
+        });
+        return;
+      }
+
+      if (allowLegacyArExempt) {
+        res.json({
+          ok: true,
+          issues: [],
+          computedArHash: baseValidation.computedArHash,
+          legacyArExempt: true,
+        });
+        return;
+      }
+
+      const arVerify = await verifyApprovedArAssetsOnServer({
+        payload: body,
+        expectedSupabaseUrl: getServerSupabaseUrl(),
+        allowedBuckets: getAllowedArStorageBuckets(),
+        downloadObject: createTrustedStorageDownloader(adminSb.client),
+      });
+
+      res.json({
+        ok: arVerify.ok,
+        issues: arVerify.issues,
+        computedArHash: arVerify.computedArHash,
+        verifiedHashes: arVerify.verifiedHashes,
+        legacyArExempt: isServerLegacyArExempt,
+      });
+    } catch (err) {
+      console.error('[POST /api/admin/products/validate-publish]', err);
+      res.status(500).json({ ok: false, error: 'Ошибка проверки готовности публикации.' });
+    }
+  });
+
+  // Staff-only authoritative catalog list (replaces direct browser SELECT * on products/product_variants,
+  // preserving full compatibility with V9 column-level privacy grants on purchase_price/supplier_*)
+  app.get('/api/admin/products/catalog', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyStaffCaller(req, false);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({
+          ok: false,
+          missingServiceRoleKey: Boolean(adminSb.missingServiceRoleKey),
+          error: adminSb.error,
+        });
+        return;
+      }
+
+      const prodRes = await adminSb.client
+        .from('products')
+        .select('*, product_variants(*)')
+        .order('our_sku', { ascending: true });
+
+      if (prodRes.error) {
+        res.status(500).json({ ok: false, error: prodRes.error.message });
+        return;
+      }
+
+      const schemaCheck = await checkV9SchemaReady(adminSb.client);
+      const revByProductId = new Map<string, { revisionVersion: number; updatedAt: string | null }>();
+      const privateByProductId = new Map<string, Record<string, unknown>>();
+
+      if (schemaCheck.ready) {
+        const [revRes, privRes] = await Promise.all([
+          adminSb.client
+            .from('product_draft_revisions')
+            .select('product_id, revision_version, updated_at'),
+          adminSb.client
+            .from('product_studio_private')
+            .select('product_id, purchase_price'),
+        ]);
+        if (!revRes.error && Array.isArray(revRes.data)) {
+          for (const r of revRes.data as Array<Record<string, unknown>>) {
+            const pid = String(r.product_id || '');
+            if (pid) {
+              revByProductId.set(pid, {
+                revisionVersion: Number(r.revision_version) || 1,
+                updatedAt: typeof r.updated_at === 'string' ? r.updated_at : null,
+              });
+            }
+          }
+        }
+        if (!privRes.error && Array.isArray(privRes.data)) {
+          for (const pr of privRes.data as Array<Record<string, unknown>>) {
+            const pid = String(pr.product_id || '');
+            if (pid) privateByProductId.set(pid, pr);
+          }
+        }
+      }
+
+      const rows = (Array.isArray(prodRes.data) ? prodRes.data : []).map((raw) => {
+        const rec = raw as Record<string, unknown>;
+        const pid = String(rec.id || '');
+        const rev = revByProductId.get(pid);
+        const priv = privateByProductId.get(pid);
+        const rawVars = Array.isArray(rec.product_variants)
+          ? (rec.product_variants as Array<Record<string, unknown>>)
+          : [];
+        const normalizedVariants = rawVars.map((v) => {
+          const stockQty = Number.isFinite(Number(v.stock_qty))
+            ? Math.max(0, Math.round(Number(v.stock_qty)))
+            : 0;
+          const reservedQty = Number.isFinite(Number(v.reserved_qty))
+            ? Math.max(0, Math.round(Number(v.reserved_qty)))
+            : 0;
+          return {
+            ...v,
+            stock_qty: stockQty,
+            reserved_qty: reservedQty,
+            available_qty: computeAvailableQty(stockQty, reservedQty),
+            is_archived: Boolean(v.is_archived),
+          };
+        });
+        return {
+          ...rec,
+          legacy_ar_exempt: Boolean(rec.legacy_ar_exempt === true),
+          purchase_price:
+            priv?.purchase_price !== undefined && priv?.purchase_price !== null
+              ? priv.purchase_price
+              : rec.purchase_price ?? null,
+          product_variants: normalizedVariants,
+          has_pending_revision: Boolean(rev),
+          revision_version: rev?.revisionVersion ?? null,
+          revision_updated_at: rev?.updatedAt ?? null,
+        };
+      });
+
+      const existingSkus = rows
+        .map((r) => String((r as Record<string, unknown>).our_sku || '').trim())
+        .filter(Boolean);
+
+      res.json({
+        ok: true,
+        migrationRequired: !schemaCheck.ready,
+        products: rows,
+        existingSkus,
+      });
+    } catch (err) {
+      console.error('[GET /api/admin/products/catalog]', err);
+      res.status(500).json({ ok: false, error: 'Ошибка загрузки каталога товаров.' });
+    }
+  });
+
+  // Admin-only safe product deletion (blocks deletion if any variant is referenced in order_items)
+  app.delete('/api/admin/products/:id', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyStaffCaller(req, true);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+      const productId = String(req.params.id || '').trim();
+      if (!UUID_RE.test(productId)) {
+        res.status(400).json({ ok: false, error: 'Некорректный идентификатор товара.' });
+        return;
+      }
+
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({ ok: false, error: adminSb.error });
+        return;
+      }
+
+      const varRes = await adminSb.client
+        .from('product_variants')
+        .select('id, reserved_qty')
+        .eq('product_id', productId);
+      if (varRes.error) {
+        res.status(500).json({ ok: false, error: varRes.error.message });
+        return;
+      }
+
+      const variants = (Array.isArray(varRes.data) ? varRes.data : []) as Array<{
+        id: string;
+        reserved_qty?: number | null;
+      }>;
+      const variantIds = variants.map((v) => v.id).filter(Boolean);
+      const hasReserved = variants.some((v) => Number(v.reserved_qty || 0) > 0);
+      if (hasReserved) {
+        res.status(409).json({
+          ok: false,
+          code: 'product_has_reservations',
+          error: 'Невозможно удалить товар: по его вариантам есть активные резервы в заказах.',
+        });
+        return;
+      }
+
+      if (variantIds.length > 0) {
+        const orderItemsCheck = await adminSb.client
+          .from('order_items')
+          .select('id')
+          .in('variant_id', variantIds)
+          .limit(1);
+        if (!orderItemsCheck.error && Array.isArray(orderItemsCheck.data) && orderItemsCheck.data.length > 0) {
+          res.status(409).json({
+            ok: false,
+            code: 'product_has_orders',
+            error: 'Невозможно удалить товар: он участвует в исторических заказах. Архивируйте варианты вместо удаления.',
+          });
+          return;
+        }
+      }
+
+      const delVars = await adminSb.client
+        .from('product_variants')
+        .delete()
+        .eq('product_id', productId);
+      if (delVars.error) {
+        res.status(409).json({
+          ok: false,
+          error: delVars.error.message || 'Не удалось удалить варианты товара.',
+        });
+        return;
+      }
+
+      const delProd = await adminSb.client
+        .from('products')
+        .delete()
+        .eq('id', productId);
+      if (delProd.error) {
+        res.status(500).json({ ok: false, error: delProd.error.message });
+        return;
+      }
+
+      res.json({ ok: true, productId });
+    } catch (err) {
+      console.error('[DELETE /api/admin/products/:id]', err);
+      res.status(500).json({ ok: false, error: 'Ошибка удаления товара.' });
+    }
+  });
+
+  // Authoritative staff-only product + inventory + private cost + pending revision fetch
+  app.get('/api/admin/products/:id/studio', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyStaffCaller(req, false);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+      const productId = String(req.params.id || '').trim();
+      if (!UUID_RE.test(productId)) {
+        res.status(400).json({ ok: false, error: 'Некорректный идентификатор товара.' });
+        return;
+      }
+
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({
+          ok: false,
+          missingServiceRoleKey: Boolean(adminSb.missingServiceRoleKey),
+          error: adminSb.error,
+        });
+        return;
+      }
+
+      const prodRes = await adminSb.client
+        .from('products')
+        .select('*')
+        .eq('id', productId)
+        .maybeSingle();
+
+      if (prodRes.error) {
+        res.status(500).json({ ok: false, error: prodRes.error.message });
+        return;
+      }
+      if (!prodRes.data) {
+        res.status(404).json({ ok: false, error: 'Товар не найден.' });
+        return;
+      }
+
+      const varRes = await adminSb.client
+        .from('product_variants')
+        .select('*')
+        .eq('product_id', productId)
+        .order('variant_size', { ascending: true });
+
+      if (varRes.error) {
+        res.status(500).json({ ok: false, error: varRes.error.message });
+        return;
+      }
+
+      const authoritativeVariants = (Array.isArray(varRes.data) ? varRes.data : []).map((v) => {
+        const rec = v as Record<string, unknown>;
+        const stockQty = Number.isFinite(Number(rec.stock_qty))
+          ? Math.max(0, Math.round(Number(rec.stock_qty)))
+          : 0;
+        const reservedQty = Number.isFinite(Number(rec.reserved_qty))
+          ? Math.max(0, Math.round(Number(rec.reserved_qty)))
+          : 0;
+        return {
+          id: String(rec.id || ''),
+          product_id: String(rec.product_id || productId),
+          variant_size: String(rec.variant_size || ''),
+          variant_sku: String(rec.variant_sku || ''),
+          retail_price: Number(rec.retail_price ?? 0) || 0,
+          purchase_price:
+            rec.purchase_price !== null && rec.purchase_price !== undefined
+              ? Number(rec.purchase_price)
+              : null,
+          stock_qty: stockQty,
+          reserved_qty: reservedQty,
+          available_qty: computeAvailableQty(stockQty, reservedQty),
+          is_archived: Boolean(rec.is_archived),
+          length_mode: String(rec.length_mode || 'fixed'),
+          base_length_cm: rec.base_length_cm ?? null,
+          extender_cm: rec.extender_cm ?? null,
+        };
+      });
+
+      const schemaCheck = await checkV9SchemaReady(adminSb.client);
+      let privateRow: Record<string, unknown> | null = null;
+      let pendingRevision: {
+        baseUpdatedAt: string | null;
+        baseVersion: number | null;
+        revisionVersion: number;
+        updatedAt: string | null;
+        updatedBy: string | null;
+        payload: Record<string, unknown>;
+      } | null = null;
+
+      if (schemaCheck.ready) {
+        const [privRes, revRes] = await Promise.all([
+          adminSb.client
+            .from('product_studio_private')
+            .select('*')
+            .eq('product_id', productId)
+            .maybeSingle(),
+          adminSb.client
+            .from('product_draft_revisions')
+            .select('*')
+            .eq('product_id', productId)
+            .maybeSingle(),
+        ]);
+
+        if (!privRes.error && privRes.data) {
+          privateRow = privRes.data as Record<string, unknown>;
+        }
+        if (!revRes.error && revRes.data) {
+          const r = revRes.data as Record<string, unknown>;
+          pendingRevision = {
+            baseUpdatedAt: typeof r.base_updated_at === 'string' ? r.base_updated_at : null,
+            baseVersion: Number.isInteger(Number(r.base_version)) ? Number(r.base_version) : null,
+            revisionVersion: Number.isInteger(Number(r.revision_version)) && Number(r.revision_version) > 0
+              ? Number(r.revision_version)
+              : 1,
+            updatedAt: typeof r.updated_at === 'string' ? r.updated_at : null,
+            updatedBy: typeof r.updated_by === 'string' ? r.updated_by : null,
+            payload:
+              r.revision_payload && typeof r.revision_payload === 'object'
+                ? (r.revision_payload as Record<string, unknown>)
+                : {},
+          };
+        }
+      }
+
+      const prod = prodRes.data as Record<string, unknown>;
+      const isPublished =
+        prod.publication_status !== undefined && prod.publication_status !== null
+          ? String(prod.publication_status) === 'published'
+          : true;
+      const productVersion =
+        Number.isInteger(Number(prod.version)) && Number(prod.version) > 0
+          ? Number(prod.version)
+          : 1;
+
+      res.json({
+        ok: true,
+        migrationRequired: !schemaCheck.ready,
+        product: prod,
+        variants: authoritativeVariants,
+        private: privateRow,
+        pendingRevision,
+        isPublished,
+        legacyArExempt: Boolean(prod.legacy_ar_exempt === true),
+        productVersion,
+        arApprovalStatus: typeof prod.ar_approval_status === 'string' ? prod.ar_approval_status : null,
+        baseUpdatedAt: typeof prod.updated_at === 'string' ? prod.updated_at : null,
+      });
+    } catch (err) {
+      console.error('[GET /api/admin/products/:id/studio]', err);
+      res.status(500).json({ ok: false, error: 'Ошибка загрузки данных товара.' });
+    }
+  });
+
+  // Discard a pending draft revision of a published product without affecting the live product
+  app.delete('/api/admin/products/:id/revision', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyStaffCaller(req, false);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+      const productId = String(req.params.id || '').trim();
+      if (!UUID_RE.test(productId)) {
+        res.status(400).json({ ok: false, error: 'Некорректный идентификатор товара.' });
+        return;
+      }
+
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({ ok: false, error: adminSb.error });
+        return;
+      }
+
+      const schemaCheck = await checkV9SchemaReady(adminSb.client);
+      if (!schemaCheck.ready) {
+        res.status(503).json({
+          ok: false,
+          migrationRequired: true,
+          error: 'Требуется выполнить SQL-миграцию Smart Product Studio V9 в Supabase.',
+        });
+        return;
+      }
+
+      const { error } = await adminSb.client
+        .from('product_draft_revisions')
+        .delete()
+        .eq('product_id', productId);
+
+      if (error) {
+        res.status(500).json({ ok: false, error: error.message });
+        return;
+      }
+
+      res.json({ ok: true, productId });
+    } catch (err) {
+      console.error('[DELETE /api/admin/products/:id/revision]', err);
+      res.status(500).json({ ok: false, error: 'Ошибка удаления черновика изменений.' });
+    }
+  });
+
+  app.get('/api/admin/products/drafts', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyStaffCaller(req, false);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({ ok: false, error: adminSb.error });
+        return;
+      }
+
+      const schemaCheck = await checkV9SchemaReady(adminSb.client);
+      if (!schemaCheck.ready) {
+        res.status(503).json({
+          ok: false,
+          migrationRequired: true,
+          missingItems: schemaCheck.missingItems,
+          drafts: [],
+          error:
+            'Миграция базы данных Smart Product Studio V9 ещё не выполнена в Supabase. Серверные черновики станут доступны после применения миграции (локальные черновики в браузере работают).',
+        });
+        return;
+      }
+
+      const [draftsRes, revisionsRes] = await Promise.all([
+        adminSb.client
+          .from('products')
+          .select('*, product_variants(*), product_studio_private(*)')
+          .eq('publication_status', 'draft')
+          .order('updated_at', { ascending: false })
+          .limit(100),
+        adminSb.client
+          .from('product_draft_revisions')
+          .select('product_id, base_updated_at, base_version, revision_version, revision_payload, updated_by, updated_at')
+          .order('updated_at', { ascending: false })
+          .limit(100),
+      ]);
+
+      if (draftsRes.error) {
+        if (isV9MigrationMissingError(draftsRes.error)) {
+          res.status(503).json({
+            ok: false,
+            migrationRequired: true,
+            drafts: [],
+            error: 'Требуется выполнить SQL-миграцию Smart Product Studio V9 в Supabase.',
+          });
+          return;
+        }
+        res.status(500).json({ ok: false, error: draftsRes.error.message });
+        return;
+      }
+
+      const combined: Array<Record<string, unknown>> = (Array.isArray(draftsRes.data)
+        ? draftsRes.data
+        : []
+      ).map((d) => ({
+        ...(d as Record<string, unknown>),
+        _recordKind: 'draft',
+      }));
+
+      if (!revisionsRes.error && Array.isArray(revisionsRes.data) && revisionsRes.data.length > 0) {
+        const revRows = revisionsRes.data as Array<Record<string, unknown>>;
+        const revProductIds = revRows
+          .map((r) => String(r.product_id || '').trim())
+          .filter((id) => UUID_RE.test(id));
+        if (revProductIds.length > 0) {
+          const parentRes = await adminSb.client
+            .from('products')
+            .select('*, product_variants(*), product_studio_private(*)')
+            .in('id', revProductIds);
+          if (!parentRes.error && Array.isArray(parentRes.data)) {
+            const byId = new Map<string, Record<string, unknown>>();
+            for (const p of parentRes.data as Array<Record<string, unknown>>) {
+              byId.set(String(p.id || ''), p);
+            }
+            for (const rev of revRows) {
+              const pid = String(rev.product_id || '');
+              const parent = byId.get(pid);
+              if (!parent) continue;
+              combined.push({
+                ...parent,
+                _recordKind: 'revision',
+                base_updated_at: rev.base_updated_at ?? parent.updated_at ?? null,
+                base_version: rev.base_version ?? parent.version ?? 1,
+                revision_version: rev.revision_version ?? 1,
+                revision_updated_at: rev.updated_at ?? parent.updated_at ?? null,
+                revision_updated_by: rev.updated_by ?? null,
+                revision_payload: rev.revision_payload ?? {},
+              });
+            }
+          }
+        }
+      }
+
+      combined.sort((a, b) => {
+        const ta = String(a.revision_updated_at || a.updated_at || a.created_at || '');
+        const tb = String(b.revision_updated_at || b.updated_at || b.created_at || '');
+        return tb.localeCompare(ta);
+      });
+
+      res.json({
+        ok: true,
+        migrationRequired: false,
+        drafts: combined,
+      });
+    } catch (err) {
+      console.error('[GET /api/admin/products/drafts]', err);
+      res.status(500).json({ ok: false, error: 'Ошибка загрузки черновиков.' });
+    }
+  });
+
+  app.post('/api/admin/products/save', async (req: Request, res: Response) => {
+    try {
+      const authCheck = await verifyStaffCaller(req, false);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ ok: false, error: authCheck.error });
+        return;
+      }
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+
+      // 1. Strict explicit publicationStatus parsing (missing defaults to 'draft', NEVER auto-publishes)
+      const parsedStatus = parseExplicitPublicationStatus(body);
+      if (!parsedStatus.ok) {
+        res.status(400).json({ ok: false, error: parsedStatus.error });
+        return;
+      }
+      const publicationStatus = parsedStatus.status;
+
+      const adminSb = resolveSupabaseAdminClient();
+      if (!adminSb.ok) {
+        res.status(503).json({
+          ok: false,
+          missingServiceRoleKey: Boolean(adminSb.missingServiceRoleKey),
+          error: adminSb.error,
+        });
+        return;
+      }
+
+      // 2. Safe pre-migration behavior: NEVER strip V9 columns
+      const schemaCheck = await checkV9SchemaReady(adminSb.client);
+      if (!schemaCheck.ready) {
+        res.status(503).json({
+          ok: false,
+          migrationRequired: true,
+          missingItems: schemaCheck.missingItems,
+          error:
+            publicationStatus === 'published'
+              ? 'Публикация заблокирована: SQL-миграция Smart Product Studio V9 ещё не применена в Supabase. Выполните миграцию 20261220_smart_product_studio_v9.sql (черновик сохранён локально).'
+              : 'Серверное сохранение черновика недоступно до выполнения SQL-миграции Smart Product Studio V9 в Supabase. Черновик безопасно сохранён локально в браузере.',
+        });
+        return;
+      }
+
+      const existingProductId = String(body.productId || '').trim() || null;
+      if (existingProductId && !UUID_RE.test(existingProductId)) {
+        res.status(400).json({ ok: false, error: 'Некорректный идентификатор товара.' });
+        return;
+      }
+
+      const rawOurSku = String(body.ourSku || '').trim().toUpperCase().slice(0, 40);
+      const isPendingSku =
+        body.skuPending === true ||
+        !rawOurSku ||
+        rawOurSku.startsWith('DRAFT-') ||
+        rawOurSku.startsWith('TEMP-');
+      if (isPendingSku && publicationStatus === 'published') {
+        res.status(400).json({
+          ok: false,
+          code: 'sku_not_finalized',
+          error:
+            'Невозможно опубликовать товар без подтверждённого артикула. Обновите список артикулов каталога и повторите попытку.',
+        });
+        return;
+      }
+      const ourSku =
+        rawOurSku ||
+        `DRAFT-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+
+      let existingRow: {
+        id: string;
+        publication_status?: string;
+        updated_at?: string | null;
+        version?: number | null;
+        legacy_ar_exempt?: boolean | null;
+        ar_approval_status?: string | null;
+      } | null = null;
+      if (existingProductId) {
+        const lookup = await adminSb.client
+          .from('products')
+          .select('id, publication_status, updated_at, version, legacy_ar_exempt, ar_approval_status')
+          .eq('id', existingProductId)
+          .maybeSingle();
+        if (lookup.error) {
+          res.status(500).json({ ok: false, error: lookup.error.message });
+          return;
+        }
+        if (!lookup.data) {
+          res.status(404).json({ ok: false, error: 'Редактируемый товар не найден в базе.' });
+          return;
+        }
+        existingRow = lookup.data as {
+          id: string;
+          publication_status?: string;
+          updated_at?: string | null;
+          version?: number | null;
+          legacy_ar_exempt?: boolean | null;
+          ar_approval_status?: string | null;
+        };
+      }
+
+      // Server-authoritative legacy exemption flag (NEVER read from client payload)
+      const isServerLegacyArExempt = Boolean(existingRow && existingRow.legacy_ar_exempt === true);
+
+      const expectedVersion =
+        existingProductId &&
+        body.productVersion !== undefined &&
+        body.productVersion !== null &&
+        Number.isInteger(Number(body.productVersion)) &&
+        Number(body.productVersion) > 0
+          ? Number(body.productVersion)
+          : null;
+
+      const expectedRevisionVersion =
+        body.revisionVersion !== undefined &&
+        body.revisionVersion !== null &&
+        Number.isInteger(Number(body.revisionVersion)) &&
+        Number(body.revisionVersion) > 0
+          ? Number(body.revisionVersion)
+          : null;
+
+      // 3. SAFE PUBLISHED-PRODUCT DRAFT REVISION PATH (ATOMIC VERSION-LOCKED RPC):
+      //    If the existing product is ALREADY published and staff clicks Save Draft,
+      //    store pending edits ONLY in public.product_draft_revisions via
+      //    save_product_draft_revision_v9 (checking BOTH base_version and revision_version).
+      if (existingRow && existingRow.publication_status === 'published' && publicationStatus === 'draft') {
+        const revisionPayload =
+          body.draftMeta && typeof body.draftMeta === 'object'
+            ? (body.draftMeta as Record<string, unknown>)
+            : body;
+
+        const revRpc = await adminSb.client.rpc('save_product_draft_revision_v9', {
+          p_product_id: existingRow.id,
+          p_base_version: expectedVersion,
+          p_expected_revision_version: expectedRevisionVersion,
+          p_revision_payload: {
+            ...revisionPayload,
+            productId: existingRow.id,
+            isPublishedProduct: true,
+            hasPendingRevision: true,
+          },
+          p_updated_by: authCheck.email,
+        });
+
+        if (revRpc.error || !revRpc.data) {
+          if (revRpc.error && isV9MigrationMissingError(revRpc.error)) {
+            res.status(503).json({
+              ok: false,
+              migrationRequired: true,
+              error:
+                'Функция save_product_draft_revision_v9 отсутствует в БД. Выполните обновлённую SQL-миграцию 20261220_smart_product_studio_v9.sql в Supabase.',
+            });
+            return;
+          }
+          const pgCode = String((revRpc.error as { code?: unknown } | null)?.code || '');
+          const rawMsg = String(revRpc.error?.message || '');
+          if (pgCode === '40001' || rawMsg.toLowerCase().includes('conflict')) {
+            const isRevConflict = rawMsg.toLowerCase().includes('revision_conflict');
+            res.status(409).json({
+              ok: false,
+              conflict: true,
+              code: isRevConflict ? 'revision_conflict' : 'edit_conflict',
+              error: isRevConflict
+                ? 'Конфликт сохранения черновика: черновик изменений этого товара уже был обновлён в другой сессии. Обновите данные перед повторным сохранением.'
+                : 'Конфликт сохранения: опубликованный товар был изменён в другой сессии. Обновите данные товара перед сохранением.',
+            });
+            return;
+          }
+          res.status(500).json({ ok: false, error: rawMsg || 'Ошибка сохранения черновика изменений.' });
+          return;
+        }
+
+        const revData = revRpc.data as {
+          base_version?: number;
+          base_updated_at?: string | null;
+          revision_version?: number;
+          updated_at?: string | null;
+        };
+
+        res.json({
+          ok: true,
+          productId: existingRow.id,
+          publicationStatus: 'published',
+          legacyArExempt: isServerLegacyArExempt,
+          savedAsRevision: true,
+          productVersion: revData.base_version ?? existingRow.version ?? 1,
+          revisionVersion: revData.revision_version ?? 1,
+          baseUpdatedAt: revData.base_updated_at ?? existingRow.updated_at ?? null,
+          revisionUpdatedAt: revData.updated_at ?? new Date().toISOString(),
+          migrationRequired: false,
+        });
+        return;
+      }
+
+      // 4. Strict server-side publish validation + independent Supabase Storage AR byte verification
+      //    Existing legacy_ar_exempt products may publish non-AR edits without AR approval;
+      //    submitting approved AR runs full verification and permanently clears legacy_ar_exempt in DB.
+      const attemptingApprovedAr = String(body.arApprovalStatus || '').trim() === 'approved';
+      const skipArValidationForLegacy =
+        publicationStatus === 'published' && isServerLegacyArExempt && !attemptingApprovedAr;
+
+      let computedArHash = serverComputeArApprovalHash(body);
+      if (publicationStatus === 'published') {
+        const validation = validateStrictPublishPayload(body, {
+          allowLegacyArExempt: skipArValidationForLegacy,
+        });
+        if (!validation.ok) {
+          res.status(422).json({
+            ok: false,
+            error: 'Публикация отклонена: не выполнены обязательные требования.',
+            issues: validation.issues,
+            computedArHash: validation.computedArHash,
+          });
+          return;
+        }
+
+        if (!skipArValidationForLegacy) {
+          const arVerify = await verifyApprovedArAssetsOnServer({
+            payload: body,
+            expectedSupabaseUrl: getServerSupabaseUrl(),
+            allowedBuckets: getAllowedArStorageBuckets(),
+            downloadObject: createTrustedStorageDownloader(adminSb.client),
+          });
+          if (!arVerify.ok) {
+            res.status(422).json({
+              ok: false,
+              error: 'Публикация отклонена: AR-файлы не прошли серверную проверку подлинности и целостности.',
+              issues: arVerify.issues,
+              computedArHash: arVerify.computedArHash,
+            });
+            return;
+          }
+          computedArHash = arVerify.computedArHash;
+        }
+      }
+
+      if (!existingProductId) {
+        const dupSku = await adminSb.client
+          .from('products')
+          .select('id, our_sku')
+          .eq('our_sku', ourSku)
+          .limit(1);
+        if (!dupSku.error && Array.isArray(dupSku.data) && dupSku.data.length > 0) {
+          res.status(409).json({
+            ok: false,
+            error: `Товар с артикулом ${ourSku} уже существует.`,
+          });
+          return;
+        }
+      }
+
+      // 5. Build durable media & strict product / private / variant payloads for atomic RPC
+      const galleryUrls = Array.isArray(body.galleryImages)
+        ? body.galleryImages
+            .map((u) => sanitizeDurableHttpUrl(u))
+            .filter((u): u is string => Boolean(u))
+            .slice(0, 5)
+        : [];
+      const catalogImageUrl = sanitizeDurableHttpUrl(body.catalogImageUrl) || galleryUrls[0] || null;
+      const sanitizedTryonPrimary = sanitizeDurableHttpUrl(body.tryonSpriteUrl);
+      const sanitizedTryonLeft = sanitizeDurableHttpUrl(body.tryonSpriteLeftUrl);
+      const sanitizedTryonRight = sanitizeDurableHttpUrl(body.tryonSpriteRightUrl);
+      const hasAnyDurableArSprite = Boolean(
+        sanitizedTryonPrimary || sanitizedTryonLeft || sanitizedTryonRight
+      );
+
+      const arStatusNormalized =
+        publicationStatus === 'published'
+          ? skipArValidationForLegacy
+            ? hasAnyDurableArSprite
+              ? 'draft'
+              : 'unapproved'
+            : 'approved'
+          : body.arApprovalStatus === 'approved' && String(body.arApprovedHash || '').trim() === computedArHash
+            ? 'approved'
+            : body.arApprovalStatus === 'draft'
+              ? 'draft'
+              : 'unapproved';
+
+      const productJson: Record<string, unknown> = {
+        id: existingProductId,
+        our_sku: ourSku,
+        category: String(body.category || 'bracelet').trim().toLowerCase(),
+        subgroup_slug: String(body.subgroupSlug || '').trim() || null,
+        name_ua: String(body.nameUa || '').trim() || (publicationStatus === 'draft' ? ourSku : ''),
+        name_ru: String(body.nameRu || '').trim() || (publicationStatus === 'draft' ? ourSku : ''),
+        material_id: String(body.materialId || '').trim() || null,
+        material: String(body.materialRu || '').trim() || null,
+        material_ua: String(body.materialUa || '').trim() || null,
+        coating_id: String(body.coatingId || '').trim() || null,
+        coating: String(body.coatingRu || '').trim() || null,
+        coating_ua: String(body.coatingUa || '').trim() || null,
+        insert_stone_id: String(body.insertStoneId || '').trim() || null,
+        insert_stone: String(body.insertStoneRu || '').trim() || null,
+        insert_stone_ua: String(body.insertStoneUa || '').trim() || null,
+        stone_colors: Array.isArray(body.stoneColors)
+          ? body.stoneColors.map((s) => String(s || '').trim().toLowerCase()).filter(Boolean)
+          : [],
+        description_ru: String(body.descriptionRu || '').trim() || null,
+        description_ua: String(body.descriptionUa || '').trim() || null,
+        description_ua_manual: Boolean(body.descriptionUaManual),
+        description_ru_manual: Boolean(body.descriptionRuManual),
+        clasp_type_id: String(body.claspTypeId || '').trim() || null,
+        clasp_type: String(body.claspType || '').trim() || null,
+        width_mm: toFiniteNumOrNull(body.widthMm),
+        height_mm: toFiniteNumOrNull(body.heightMm),
+        base_length_cm: toFiniteNumOrNull(body.baseLengthCm),
+        weight_g: toFiniteNumOrNull(body.weightGrams),
+        catalog_image_url: catalogImageUrl,
+        gallery_images: galleryUrls,
+        tryon_sprite_url: sanitizeDurableHttpUrl(body.tryonSpriteUrl),
+        tryon_sprite_left_url: sanitizeDurableHttpUrl(body.tryonSpriteLeftUrl),
+        tryon_sprite_right_url: sanitizeDurableHttpUrl(body.tryonSpriteRightUrl),
+        ar_mirrored_confirmed: Boolean(body.arMirroredConfirmed),
+        ar_calibration: body.arCalibration && typeof body.arCalibration === 'object' ? body.arCalibration : {},
+        anchor_x: toFiniteNumOrNull(body.anchorX) ?? 0.5,
+        anchor_y: toFiniteNumOrNull(body.anchorY) ?? 0.5,
+        default_scale: toFiniteNumOrNull(body.defaultScale) ?? 1,
+        base_angle_deg: toFiniteNumOrNull(body.baseAngleDeg) ?? 0,
+        fit_offset_x: toFiniteNumOrNull(body.fitOffsetX) ?? 0,
+        fit_offset_y: toFiniteNumOrNull(body.fitOffsetY) ?? 0,
+        publication_status: publicationStatus,
+        construction_type_id: String(body.constructionTypeId || '').trim() || null,
+        construction_type_ua: String(body.constructionTypeUa || '').trim() || null,
+        construction_type_ru: String(body.constructionTypeRu || '').trim() || null,
+        fastening_type_id: String(body.fasteningTypeId || '').trim() || null,
+        fastening_type_ua: String(body.fasteningTypeUa || '').trim() || null,
+        fastening_type_ru: String(body.fasteningTypeRu || '').trim() || null,
+        pair_config: String(body.pairConfig || '').trim() || null,
+        attachment_type: String(body.attachmentType || '').trim() || null,
+        pendant_includes_chain:
+          typeof body.pendantIncludesChain === 'boolean' ? body.pendantIncludesChain : null,
+        ring_size_mode: String(body.ringSizeMode || '').trim() || null,
+        ring_sizing_standard:
+          body.ringSizingStandard === 'supplier_table'
+            ? 'supplier_table'
+            : body.ringSizingStandard === 'standard_diameter'
+              ? 'standard_diameter'
+              : null,
+        ring_min_diameter_mm: toFiniteNumOrNull(body.ringMinDiameterMm),
+        ring_max_diameter_mm: toFiniteNumOrNull(body.ringMaxDiameterMm),
+        length_adjust_mode: String(body.lengthAdjustMode || '').trim() || null,
+        min_length_cm: toFiniteNumOrNull(body.minLengthCm),
+        max_length_cm: toFiniteNumOrNull(body.maxLengthCm),
+        fastening_positions_cm: Array.isArray(body.fasteningPositionsCm)
+          ? body.fasteningPositionsCm.map(Number).filter(Number.isFinite)
+          : null,
+        ar_source_mode: String(body.arSourceMode || 'storefront').trim(),
+        ar_approval_status: arStatusNormalized,
+        ar_approved_at: arStatusNormalized === 'approved' ? new Date().toISOString() : null,
+        ar_approved_hash: arStatusNormalized === 'approved' ? computedArHash : null,
+      };
+
+      const parsedPurchasePrice = toFiniteNumOrNull(body.purchasePrice);
+      const validPurchasePrice =
+        parsedPurchasePrice !== null && parsedPurchasePrice > 0 ? parsedPurchasePrice : null;
+      const shouldUpdatePurchasePrice = !existingProductId || body.purchasePriceDirty === true;
+
+      const privateJson: Record<string, unknown> = {
+        ...(shouldUpdatePurchasePrice ? { purchase_price: validPurchasePrice } : {}),
+        technical_ar_photo_url: sanitizeDurableHttpUrl(body.technicalArPhotoUrl),
+        ar_approved_by: arStatusNormalized === 'approved' ? authCheck.email : null,
+        ar_approval_checklist:
+          body.arQualityChecklist && typeof body.arQualityChecklist === 'object'
+            ? body.arQualityChecklist
+            : {},
+        draft_meta: body.draftMeta && typeof body.draftMeta === 'object' ? body.draftMeta : {},
+      };
+
+      const rawVariants = Array.isArray(body.variants)
+        ? (body.variants as Array<Record<string, unknown>>)
+        : [];
+      const variantsJson = rawVariants.map((v, idx) => {
+        const existingVarId =
+          typeof v.dbId === 'string' && v.dbId.trim()
+            ? v.dbId.trim()
+            : typeof v.id === 'string' && v.id.trim()
+              ? v.id.trim()
+              : null;
+        // Preserve authoritative DB stock_qty when editing an existing variant whose stock was NOT modified
+        const stockExplicitlyUnchanged = Boolean(existingVarId) && v.stockDirty === false;
+        const rawStock = stockExplicitlyUnchanged
+          ? null
+          : v.stockQty !== undefined
+            ? v.stockQty
+            : v.stock_qty;
+        const parsedStock =
+          rawStock !== undefined && rawStock !== null && rawStock !== '' && Number.isFinite(Number(rawStock))
+            ? Math.round(Number(rawStock))
+            : null;
+        return {
+          id: existingVarId,
+          variant_size: String(v.variantSize || v.sizeValue || v.variant_size || 'Універсальний')
+            .trim()
+            .slice(0, 64),
+          variant_sku: String(v.variantSku || v.variant_sku || `${ourSku}-${idx + 1}`)
+            .trim()
+            .slice(0, 64),
+          retail_price: Math.max(0, Number(v.retailPrice ?? v.retail_price ?? 0) || 0),
+          // Never send client reserved_qty; null stock_qty preserves authoritative DB physical stock on existing variants
+          stock_qty: parsedStock,
+          is_archived: Boolean(v.isArchived ?? v.is_archived),
+          length_mode:
+            v.lengthMode === 'extension' ||
+            v.lengthMode === 'adjustable' ||
+            v.length_mode === 'adjustable'
+              ? 'adjustable'
+              : 'fixed',
+          base_length_cm: toFiniteNumOrNull(v.baseLengthCm ?? v.base_length_cm),
+          extender_cm: toFiniteNumOrNull(v.extenderCm ?? v.extender_cm),
+        };
+      });
+
+      // 6. Execute single atomic PostgreSQL transaction via save_product_with_variants_v9 RPC
+      //    Uses EXACT integer p_expected_version (ZERO timestamp tolerance).
+      const rpcRes = await adminSb.client.rpc('save_product_with_variants_v9', {
+        p_product: productJson,
+        p_variants: variantsJson,
+        p_private: privateJson,
+        p_allow_delete_variants: false,
+        p_expected_version: expectedVersion,
+      });
+
+      if (rpcRes.error || !rpcRes.data) {
+        if (rpcRes.error && isV9MigrationMissingError(rpcRes.error)) {
+          res.status(503).json({
+            ok: false,
+            migrationRequired: true,
+            error:
+              'Функция транзакционного сохранения save_product_with_variants_v9 отсутствует в БД. Выполните обновлённую SQL-миграцию 20261220_smart_product_studio_v9.sql в Supabase.',
+          });
+          return;
+        }
+        const pgCode = String((rpcRes.error as { code?: unknown } | null)?.code || '');
+        const rawMsg = String(rpcRes.error?.message || '');
+
+        if (pgCode === '40001' || rawMsg.toLowerCase().includes('conflict:')) {
+          res.status(409).json({
+            ok: false,
+            conflict: true,
+            code: 'edit_conflict',
+            error:
+              'Конфликт сохранения: товар был изменён в другой сессии. Обновите данные товара перед повторным сохранением.',
+          });
+          return;
+        }
+        if (rawMsg.includes('stock_below_reserved')) {
+          res.status(422).json({
+            ok: false,
+            code: 'stock_below_reserved',
+            error:
+              'Нельзя уменьшить общий остаток ниже зарезервированного количества в активных заказах. Увеличьте остаток или проверьте резервы.',
+            details: rawMsg,
+          });
+          return;
+        }
+
+        const status =
+          pgCode === '23505'
+            ? 409
+            : pgCode === '22023' || pgCode === '23514' || pgCode === '22P02'
+              ? 422
+              : 500;
+        res.status(status).json({
+          ok: false,
+          error: rawMsg || 'Транзакция сохранения товара и вариантов отклонена БД.',
+        });
+        return;
+      }
+
+      const rpcPayload = rpcRes.data as {
+        product_id?: string;
+        publication_status?: 'draft' | 'published';
+        legacy_ar_exempt?: boolean;
+        version?: number;
+        updated_at?: string | null;
+        variants?: Array<Record<string, unknown>>;
+        archived_variant_ids?: string[];
+        protected_variant_ids?: string[];
+      };
+
+      res.json({
+        ok: true,
+        productId: String(rpcPayload.product_id || existingProductId || ''),
+        publicationStatus: rpcPayload.publication_status || publicationStatus,
+        legacyArExempt: Boolean(rpcPayload.legacy_ar_exempt === true),
+        arApprovalStatus: arStatusNormalized,
+        savedAsRevision: false,
+        productVersion: Number(rpcPayload.version) || 1,
+        revisionVersion: null,
+        updatedAt: rpcPayload.updated_at || null,
+        computedArHash,
+        variants: Array.isArray(rpcPayload.variants) ? rpcPayload.variants : [],
+        archivedVariantIds: Array.isArray(rpcPayload.archived_variant_ids)
+          ? rpcPayload.archived_variant_ids
+          : [],
+        migrationRequired: false,
+      });
+    } catch (err) {
+      console.error('[POST /api/admin/products/save]', err);
+      res.status(500).json({ ok: false, error: 'Ошибка сохранения товара.' });
     }
   });
 

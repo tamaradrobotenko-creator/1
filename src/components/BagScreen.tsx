@@ -4,14 +4,17 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   Copy,
   CreditCard,
   ExternalLink,
   Link2,
+  Loader2,
   MapPin,
   MessageCircle,
   Minus,
   Package,
+  Phone,
   Plus,
   Send,
   ShieldCheck,
@@ -30,7 +33,6 @@ import {
   METAL_NAMES,
   PAYMENT_METHOD_NAMES,
   PAYMENT_STATUS_NAMES,
-  PICKUP_NAMES,
   t,
 } from '../lib/i18n';
 import {
@@ -46,6 +48,12 @@ import {
   PickupLocation,
   UserProfileDoc,
 } from '../types/jewelry';
+import { findMatchingVariant } from '../services/checkout';
+import {
+  fetchActivePickupPoints,
+  getLocalizedPickupPoint,
+  PickupPointRecord,
+} from '../services/pickupPoints';
 import {
   buildGuestOrderShareUrl,
   buildMessengerOrderLink,
@@ -64,6 +72,7 @@ interface CheckoutDraft {
   novaPoshtaPointType?: NovaPoshtaPointType;
   postalIndex?: string;
   pickupLocation?: PickupLocation;
+  pickupPointId?: string;
   paymentMethod?: PaymentMethod;
   preferredMessenger?: ContactMessenger;
   messengerContact?: string;
@@ -125,6 +134,8 @@ interface BagScreenProps {
     deliveryMethod: DeliveryMethod;
     carrier: CarrierType;
     pickupLocation: PickupLocation;
+    pickupPointId?: string;
+    pickupPointLabel?: string;
     paymentMethod: PaymentMethod;
     preferredMessenger: ContactMessenger;
     messengerContact: string;
@@ -181,6 +192,11 @@ export const BagScreen: React.FC<BagScreenProps> = ({
   const [pickupLocation, setPickupLocation] = useState<PickupLocation>(
     initialDraft.pickupLocation ?? userProfile?.pickupLocation ?? 'KYIV_CENTER'
   );
+  const [pickupPoints, setPickupPoints] = useState<PickupPointRecord[]>([]);
+  const [pickupPointsLoading, setPickupPointsLoading] = useState(true);
+  const [selectedPickupPointId, setSelectedPickupPointId] = useState<string>(
+    initialDraft.pickupPointId ?? ''
+  );
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>(() => {
     if (
       initialDraft.paymentMethod === 'FULL_PREPAY' ||
@@ -233,6 +249,7 @@ export const BagScreen: React.FC<BagScreenProps> = ({
         novaPoshtaPointType,
         postalIndex,
         pickupLocation,
+        pickupPointId: selectedPickupPointId || undefined,
         paymentMethod,
         preferredMessenger,
         messengerContact,
@@ -252,6 +269,7 @@ export const BagScreen: React.FC<BagScreenProps> = ({
     novaPoshtaPointType,
     postalIndex,
     pickupLocation,
+    selectedPickupPointId,
     paymentMethod,
     preferredMessenger,
     messengerContact,
@@ -261,6 +279,29 @@ export const BagScreen: React.FC<BagScreenProps> = ({
     branchOrAddress,
     comment,
   ]);
+
+  // Dynamically load active self-pickup locations from Supabase
+  useEffect(() => {
+    let cancelled = false;
+    setPickupPointsLoading(true);
+    void fetchActivePickupPoints().then((activeList) => {
+      if (cancelled) return;
+      setPickupPoints(activeList);
+      setPickupPointsLoading(false);
+      if (activeList.length === 0) {
+        setDeliveryMethod((prev) => (prev === 'SELF_PICKUP' ? 'CARRIER' : prev));
+        setPaymentMethod((prev) => (prev === 'PICKUP_PAY' ? 'FULL_PREPAY' : prev));
+        setSelectedPickupPointId('');
+      } else {
+        setSelectedPickupPointId((prev) =>
+          activeList.some((p) => p.id === prev) ? prev : activeList[0].id
+        );
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     if (!userProfile) return;
@@ -292,7 +333,7 @@ export const BagScreen: React.FC<BagScreenProps> = ({
       const product = productsById.get(ci.productId);
       if (!product) return null;
       const matchedVariant =
-        product.variants?.find((v) => v.variant_size === ci.selectedSize) ??
+        findMatchingVariant(product.variants, ci.selectedSize) ??
         product.variants?.[0] ??
         null;
       const unitPriceUah = matchedVariant
@@ -411,6 +452,20 @@ export const BagScreen: React.FC<BagScreenProps> = ({
       }
     }
 
+    const selectedPickupPoint =
+      pickupPoints.find((p) => p.id === selectedPickupPointId) ??
+      pickupPoints[0] ??
+      null;
+
+    if (deliveryMethod === 'SELF_PICKUP' && !selectedPickupPoint) {
+      setError(
+        lang === 'UA'
+          ? 'Наразі немає доступних точок самовивозу. Оберіть доставку Новою Поштою або Укрпоштою.'
+          : 'Сейчас нет доступных точек самовывоза. Выберите доставку Новой Почтой или Укрпоштой.'
+      );
+      return;
+    }
+
     if (!termsAccepted) {
       setError(t(lang, 'checkoutTermsError'));
       return;
@@ -448,6 +503,10 @@ export const BagScreen: React.FC<BagScreenProps> = ({
       formattedBranch = parts.join(', ');
     }
 
+    const pickupPointSummary = selectedPickupPoint
+      ? getLocalizedPickupPoint(selectedPickupPoint, lang).summary
+      : '';
+
     // Сохраняем снимок состава заказа до очистки корзины для экрана подтверждения
     const snapshotItems = resolved.map((r) => ({
       name: formatProductName(r.product, lang),
@@ -461,7 +520,7 @@ export const BagScreen: React.FC<BagScreenProps> = ({
         : CARRIER_NAMES[lang][carrier];
     const deliveryAddress =
       deliveryMethod === 'SELF_PICKUP'
-        ? PICKUP_NAMES[lang][pickupLocation]
+        ? pickupPointSummary
         : [trimmedCity, formattedBranch].filter(Boolean).join(', ');
 
     setSubmitting(true);
@@ -469,6 +528,10 @@ export const BagScreen: React.FC<BagScreenProps> = ({
       deliveryMethod,
       carrier,
       pickupLocation,
+      pickupPointId:
+        deliveryMethod === 'SELF_PICKUP' ? selectedPickupPoint?.id : undefined,
+      pickupPointLabel:
+        deliveryMethod === 'SELF_PICKUP' ? pickupPointSummary : undefined,
       paymentMethod: effectivePaymentMethod,
       preferredMessenger,
       messengerContact: messengerContact.trim(),
@@ -508,6 +571,7 @@ export const BagScreen: React.FC<BagScreenProps> = ({
             novaPoshtaPointType,
             postalIndex,
             pickupLocation,
+            pickupPointId: selectedPickupPointId || undefined,
             paymentMethod: effectivePaymentMethod,
             preferredMessenger,
             messengerContact: messengerContact.trim(),
@@ -942,25 +1006,33 @@ export const BagScreen: React.FC<BagScreenProps> = ({
               ? 'Спосіб доставки по Україні'
               : 'Способ доставки по Украине'}
           </p>
-          <div className="grid grid-cols-3 gap-1.5">
+          <div
+            className={`grid gap-1.5 ${
+              pickupPoints.length > 0 ? 'grid-cols-3' : 'grid-cols-2'
+            }`}
+          >
             {(
               [
                 {
-                  id: 'NOVA_POSHTA',
+                  id: 'NOVA_POSHTA' as const,
                   label: CARRIER_NAMES[lang].NOVA_POSHTA,
                   icon: Truck,
                 },
                 {
-                  id: 'UKRPOSHTA',
+                  id: 'UKRPOSHTA' as const,
                   label: CARRIER_NAMES[lang].UKRPOSHTA,
                   icon: Package,
                 },
-                {
-                  id: 'SELF_PICKUP',
-                  label: t(lang, 'selfPickup'),
-                  icon: Store,
-                },
-              ] as const
+                ...(pickupPoints.length > 0
+                  ? [
+                      {
+                        id: 'SELF_PICKUP' as const,
+                        label: t(lang, 'selfPickup'),
+                        icon: Store,
+                      },
+                    ]
+                  : []),
+              ]
             ).map(({ id, label, icon: Icon }) => {
               const active = activeDeliveryChoice === id;
               return (
@@ -1078,31 +1150,73 @@ export const BagScreen: React.FC<BagScreenProps> = ({
           </div>
         )}
 
-        {/* Выбор бутика для Самовывоза */}
+        {/* Выбор активной точки Самовывоза из Supabase */}
         {activeDeliveryChoice === 'SELF_PICKUP' && (
           <div className="space-y-2">
-            {(
-              ['KYIV_CENTER', 'ODESA_CENTER', 'LVIV_CENTER'] as PickupLocation[]
-            ).map((loc) => (
-              <button
-                key={loc}
-                type="button"
-                onClick={() => setPickupLocation(loc)}
-                className={`w-full text-left min-h-[42px] px-4 rounded-2xl text-xs font-medium border flex items-center justify-between gap-2 transition-colors ${
-                  pickupLocation === loc
-                    ? 'bg-[#F6ECD5] dark:bg-[#3D3018] text-[#6E4F12] dark:text-[#F8E3BA] border-[#C9A353] dark:border-[#D9B77A]'
-                    : 'bg-[#FAF7F2] dark:bg-[#16141B] text-[#18161B] dark:text-[#F6F1E9] border-[#E5DDD0] dark:border-[#393444]'
-                }`}
-              >
-                <span className="inline-flex items-center gap-2 min-w-0">
-                  <MapPin className="w-3.5 h-3.5 text-[#9A7426] dark:text-[#D9B77A] shrink-0" />
-                  <span className="truncate">{PICKUP_NAMES[lang][loc]}</span>
+            {pickupPointsLoading ? (
+              <div className="min-h-[52px] px-4 rounded-2xl bg-[#FAF7F2] dark:bg-[#16141B] border border-[#E5DDD0] dark:border-[#393444] flex items-center gap-2 text-xs text-[#6B6572] dark:text-[#B5AEB8]">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#9A7426] dark:text-[#D9B77A]" />
+                <span>
+                  {lang === 'UA'
+                    ? 'Завантаження точок самовивозу...'
+                    : 'Загрузка точек самовывоза...'}
                 </span>
-                <span className="text-[10px] text-[#167A5B] dark:text-[#77C9B2] shrink-0">
-                  {lang === 'UA' ? 'Безкоштовно' : 'Бесплатно'}
-                </span>
-              </button>
-            ))}
+              </div>
+            ) : pickupPoints.length === 0 ? (
+              <div className="p-3.5 rounded-2xl bg-[#FAF7F2] dark:bg-[#16141B] border border-[#E5DDD0] dark:border-[#393444] text-xs text-[#6B6572] dark:text-[#B5AEB8]">
+                {lang === 'UA'
+                  ? 'Наразі немає активних точок самовивозу. Оберіть доставку Новою Поштою або Укрпоштою.'
+                  : 'Сейчас нет активных точек самовывоза. Выберите доставку Новой Почтой или Укрпоштой.'}
+              </div>
+            ) : (
+              pickupPoints.map((point) => {
+                const loc = getLocalizedPickupPoint(point, lang);
+                const selected = selectedPickupPointId === point.id;
+                return (
+                  <button
+                    key={point.id}
+                    type="button"
+                    onClick={() => setSelectedPickupPointId(point.id)}
+                    className={`w-full text-left p-3.5 rounded-2xl text-xs border flex items-start justify-between gap-2.5 transition-colors ${
+                      selected
+                        ? 'bg-[#F6ECD5] dark:bg-[#3D3018] text-[#6E4F12] dark:text-[#F8E3BA] border-[#C9A353] dark:border-[#D9B77A]'
+                        : 'bg-[#FAF7F2] dark:bg-[#16141B] text-[#18161B] dark:text-[#F6F1E9] border-[#E5DDD0] dark:border-[#393444] hover:border-[#C9A353]/70'
+                    }`}
+                  >
+                    <span className="inline-flex items-start gap-2 min-w-0">
+                      <MapPin className="w-3.5 h-3.5 mt-0.5 text-[#9A7426] dark:text-[#D9B77A] shrink-0" />
+                      <span className="min-w-0 space-y-0.5">
+                        <span className="block font-semibold leading-snug">
+                          {loc.name}
+                        </span>
+                        <span className="block text-[11px] opacity-85 leading-snug">
+                          {[loc.city, loc.address].filter(Boolean).join(', ')}
+                        </span>
+                        {(loc.schedule || loc.phone) && (
+                          <span className="flex flex-wrap items-center gap-x-3 gap-y-0.5 pt-0.5 text-[10.5px] opacity-75">
+                            {loc.schedule && (
+                              <span className="inline-flex items-center gap-1">
+                                <Clock className="w-2.5 h-2.5 shrink-0" />
+                                <span>{loc.schedule}</span>
+                              </span>
+                            )}
+                            {loc.phone && (
+                              <span className="inline-flex items-center gap-1">
+                                <Phone className="w-2.5 h-2.5 shrink-0" />
+                                <span>{loc.phone}</span>
+                              </span>
+                            )}
+                          </span>
+                        )}
+                      </span>
+                    </span>
+                    <span className="text-[10px] font-medium text-[#167A5B] dark:text-[#77C9B2] shrink-0">
+                      {lang === 'UA' ? 'Безкоштовно' : 'Бесплатно'}
+                    </span>
+                  </button>
+                );
+              })
+            )}
           </div>
         )}
 

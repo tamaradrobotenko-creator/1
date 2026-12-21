@@ -1,3 +1,9 @@
+import {
+  BraceletCalibrationConfig,
+  getBraceletCalibration,
+} from './braceletCalibration';
+import type { WristSilhouetteProfile } from './wristGeometry';
+
 export interface Point2D {
   x: number;
   y: number;
@@ -149,6 +155,20 @@ export interface HandJewelryAnchors {
     wristWidthPx: number;
     /** Деликатное перспективное сжатие при повороте запястья (0.78..1) */
     perspectiveScaleX: number;
+    /** Signed 3D hand yaw angle around forearm axis in degrees (-38..+38) */
+    wristYawDeg?: number;
+    /** Signed 3D hand pitch tilt toward/away from camera in degrees (-28..+28) */
+    wristPitchDeg?: number;
+    /** Anatomical elliptical wrist depth-to-width ratio (~0.62..0.72) */
+    wristDepthRatio?: number;
+    /** Measured upper forearm width ratio relative to wrist center */
+    topWidthRatio?: number;
+    /** Measured lower forearm width ratio relative to wrist center */
+    bottomWidthRatio?: number;
+    /** Confidence of image-based wrist silhouette measurement (0..1) */
+    silhouetteConfidence?: number;
+    /** Overall hand/wrist landmark tracking confidence (0..1) for temporal gating */
+    landmarkConfidence?: number;
   };
 }
 
@@ -480,12 +500,12 @@ export function computeStudioHandMetrics(
   };
 
   // Exact bare wrist calibration on studio_model_hand_extended_1797541306128.jpg (768x1376):
-  // Slender cylindrical bare wrist sits cleanly at (0.512, 0.660), width ~26.0% of image width,
-  // with crisp bare forearm continuing all the way down to y = 1.00.
-  const wristX = offsetX + 0.512 * renderedW;
-  const wristY = offsetY + 0.66 * renderedH;
-  const wristWidthPx = 0.26 * renderedW;
-  const wristAngleDeg = 0;
+  // Skin-edge measured wrist center sits at (0.511, 0.658) with dorsal wrist span ~27.6% of width
+  // (left skin contour ≈ 0.373, right ulnar contour ≈ 0.649) and a natural -1.2° forearm lean.
+  const wristX = offsetX + 0.511 * renderedW;
+  const wristY = offsetY + 0.658 * renderedH;
+  const wristWidthPx = 0.276 * renderedW;
+  const wristAngleDeg = -1.2;
 
   return {
     boxHeightRatio: STUDIO_HAND_BOX_HEIGHT_RATIO,
@@ -865,14 +885,55 @@ export function computeRingWidthPx(params: {
   return Math.max(16, Math.min(180, safeFingerPx * clampedFactor));
 }
 
+export interface BraceletWidthOptions {
+  /** Real bracelet length in cm (e.g. 16..21 cm) to reflect snug vs relaxed radial clearance */
+  lengthCm?: number | null;
+  /** Real bracelet band width/thickness in mm (e.g. 2..18 mm) */
+  widthMm?: number | null;
+  /** Optional internal dev calibration overrides */
+  calibration?: Partial<BraceletCalibrationConfig> | null;
+}
+
 /**
- * Единая формула ширины браслета по измеренной ширине запястья (в px) —
- * используется одинаково в режимах STUDIO, PHOTO и CAMERA без расхождений.
+ * Computes physically realistic outer bracelet width across the wrist (in px),
+ * taking into account actual wrist width, bracelet circumference/diameter (`lengthCm`),
+ * link thickness (`widthMm`), and internal calibration settings without stretching the design.
  */
-export function computeBraceletWidthPx(wristWidthPx: number): number {
+export function computeBraceletWidthPx(
+  wristWidthPx: number,
+  options?: BraceletWidthOptions
+): number {
+  const cal = {
+    ...getBraceletCalibration(),
+    ...(options?.calibration ?? {}),
+  };
   const safeWristPx =
-    Number.isFinite(wristWidthPx) && wristWidthPx > 0 ? wristWidthPx : 72;
-  return Math.max(36, Math.min(340, safeWristPx * 1.06));
+    Number.isFinite(wristWidthPx) && wristWidthPx > 0
+      ? wristWidthPx * cal.wristWidthMultiplier
+      : 72;
+
+  // Radial clearance relative to wrist skin based on bracelet length (16 cm snug .. 20 cm relaxed)
+  const lenCm =
+    options?.lengthCm && Number.isFinite(options.lengthCm) && options.lengthCm > 10
+      ? Math.max(14, Math.min(23, options.lengthCm))
+      : 17.5;
+  const lengthClearanceDelta = Math.max(-0.018, Math.min(0.036, (lenCm - 17.5) * 0.011));
+
+  // Thicker cuffs/links add a tiny visual outer metal thickness (~1..2.5%)
+  const bandMm =
+    options?.widthMm && Number.isFinite(options.widthMm) && options.widthMm > 0
+      ? Math.max(1.5, Math.min(24, options.widthMm))
+      : 6;
+  const thicknessBoost = Math.max(0, Math.min(0.028, (bandMm - 4) * 0.0016));
+
+  const totalClearance = Math.max(
+    1.03,
+    Math.min(1.16, cal.clearanceRatio + lengthClearanceDelta + thicknessBoost)
+  );
+  return Math.max(
+    36,
+    Math.min(360, safeWristPx * totalClearance * cal.braceletScale)
+  );
 }
 
 /**
@@ -1514,6 +1575,8 @@ export function computeHandJewelryAnchors(params: {
   ringFinger?: RingFingerId;
   prev?: HandJewelryAnchors | null;
   alpha?: number;
+  /** Optional image-measured wrist silhouette profile to fuse real skin edges with landmarks */
+  wristSilhouette?: WristSilhouetteProfile | null;
 }): HandJewelryAnchors | null {
   const {
     landmarks,
@@ -1525,6 +1588,7 @@ export function computeHandJewelryAnchors(params: {
     ringFinger = 'ring',
     prev,
     alpha = 0.34,
+    wristSilhouette = null,
   } = params;
 
   if (!landmarks || landmarks.length < 21) return null;
@@ -1662,9 +1726,10 @@ export function computeHandJewelryAnchors(params: {
     Math.min(maxSafeFingerPx, blendedFingerPx)
   );
 
-  // --- 2. БРАСЛЕТ: точная ось, угол и ширина запястья ---
+  // --- 2. БРАСЛЕТ 2.0: 3D-ориентация, анатомическая ширина запястья и слияние с силуэтом кожи ---
   const wrist = toPct(landmarks[0]);
   const thumbCmc = toPct(landmarks[1]);
+  const thumbMcp = toPct(landmarks[2]);
 
   // Центр костяшек (указательный 5, средний 9, безымянный 13) даёт истинную ось кисть-предплечье
   // без перекоса на опущенную костяшку мизинца (17)
@@ -1673,29 +1738,110 @@ export function computeHandJewelryAnchors(params: {
   const knuckleCenterY =
     indexMcp.y * 0.3 + midMcp.y * 0.45 + ringMcpPt.y * 0.25;
 
-  // Сдвигаем точку браслета на ~11% ниже складки запястья в сторону предплечья
-  // и слегка балансируем центр между стороной большого пальца (1) и мизинца (17)
-  const radialToUlnarBiasX = (pinkyMcp.x - thumbCmc.x) * 0.03;
-  const radialToUlnarBiasY = (pinkyMcp.y - thumbCmc.y) * 0.03;
-  const wristShifted: Point2D = {
-    x: wrist.x + (wrist.x - knuckleCenterX) * 0.11 + radialToUlnarBiasX,
-    y: wrist.y + (wrist.y - knuckleCenterY) * 0.11 + radialToUlnarBiasY,
-  };
-
   const axisDxPx = ((knuckleCenterX - wrist.x) / 100) * stageW;
   const axisDyPx = ((knuckleCenterY - wrist.y) / 100) * stageH;
-  const handLenPx = distPx(wrist, midMcp);
+  const palmLenPx = Math.max(16, Math.hypot(axisDxPx, axisDyPx));
+  // Unit vector along forearm->knuckles axis and perpendicular cross-wrist axis
+  const axisUx = axisDxPx / palmLenPx;
+  const axisUy = axisDyPx / palmLenPx;
+  const crossUx = -axisUy;
+  const crossUy = axisUx;
+
+  // Сдвигаем точку браслета на ~12% ниже складки запястья в сторону предплечья
+  // и слегка балансируем центр между стороной большого пальца (1) и мизинца (17)
+  const radialToUlnarBiasX = (pinkyMcp.x - thumbCmc.x) * 0.025;
+  const radialToUlnarBiasY = (pinkyMcp.y - thumbCmc.y) * 0.025;
+  let wristShifted: Point2D = {
+    x: wrist.x + (wrist.x - knuckleCenterX) * 0.12 + radialToUlnarBiasX,
+    y: wrist.y + (wrist.y - knuckleCenterY) * 0.12 + radialToUlnarBiasY,
+  };
 
   let wristAngle = (Math.atan2(axisDyPx, axisDxPx) * 180) / Math.PI + 90;
-  // Нормализуем в [-90°, +90°], чтобы дуга браслета (∩) всегда естественно огибала запястье сверху
+  // Нормализуем в [-90°, +90°], чтобы браслет всегда сидел в правильной ориентации поперёк запястья
   while (wristAngle > 90) wristAngle -= 180;
   while (wristAngle < -90) wristAngle += 180;
 
-  // Калиброванная ширина запястья от края до края кожи с учётом поворота кисти
-  const blendedWristPx = palmPx * 0.63 + handLenPx * 0.38;
-  const rawWristWidthPx =
-    Math.max(38, blendedWristPx, handLenPx * 0.66) *
-    (0.84 + 0.16 * rawHandPerspectiveX);
+  // Signed 3D hand yaw (rotation around forearm axis) from landmarks 5 (index MCP) vs 17 (pinky MCP)
+  const signedPalmDepthZ = (landmarks[5].z ?? 0) - (landmarks[17].z ?? 0);
+  const mirrorSign = mirrored ? -1 : 1;
+  const rawWristYawDeg = Math.max(
+    -38,
+    Math.min(38, signedPalmDepthZ * 310 * mirrorSign)
+  );
+
+  // Signed 3D wrist pitch (hand tilted toward/away from camera) from wrist (0) vs middle MCP (9)
+  const wristToKnuckleZ = (landmarks[9].z ?? 0) - (landmarks[0].z ?? 0);
+  const rawWristPitchDeg = Math.max(
+    -26,
+    Math.min(26, -wristToKnuckleZ * 260)
+  );
+
+  // Multi-landmark anatomical wrist width estimation (instead of relying solely on palmPx):
+  // 1) Metacarpal palm width (5 <-> 17) projected perpendicular to forearm axis
+  const palmSpanCrossPx = Math.abs(
+    (((pinkyMcp.x - indexMcp.x) / 100) * stageW) * crossUx +
+      (((pinkyMcp.y - indexMcp.y) / 100) * stageH) * crossUy
+  );
+  // 2) Carpal base span (thumb CMC 1 <-> pinky MCP 17) projected across wrist
+  const carpalSpanCrossPx = Math.abs(
+    (((pinkyMcp.x - thumbCmc.x) / 100) * stageW) * crossUx +
+      (((pinkyMcp.y - thumbCmc.y) / 100) * stageH) * crossUy
+  );
+  // 3) Mid-base span (thumb MCP 2 <-> ring MCP 13) projected across wrist
+  const midBaseCrossPx = Math.abs(
+    (((ringMcpPt.x - thumbMcp.x) / 100) * stageW) * crossUx +
+      (((ringMcpPt.y - thumbMcp.y) / 100) * stageH) * crossUy
+  );
+
+  // Yaw-aware elliptical wrist apparent width: turning wrist slightly narrows projected width
+  // down to the wrist's minor axis (~0.66 of dorsal width), never collapsing to zero.
+  const yawRad = (rawWristYawDeg * Math.PI) / 180;
+  const wristDepthRatio = 0.66;
+  const ellipseProjectedRatio = Math.sqrt(
+    Math.cos(yawRad) * Math.cos(yawRad) +
+      wristDepthRatio * wristDepthRatio * Math.sin(yawRad) * Math.sin(yawRad)
+  );
+
+  const fromPalm = Math.max(palmPx, palmSpanCrossPx) * 0.68;
+  const fromCarpal = carpalSpanCrossPx > 14 ? carpalSpanCrossPx * 0.72 : fromPalm;
+  const fromMidBase = midBaseCrossPx > 14 ? midBaseCrossPx * 0.78 : fromPalm;
+  const anatomicalWristPx =
+    (fromPalm * 0.48 + fromCarpal * 0.34 + fromMidBase * 0.18) *
+    (0.86 + 0.14 * ellipseProjectedRatio);
+
+  // Fuse real image-measured wrist skin silhouette edges when available & confident
+  let rawWristWidthPx = Math.max(36, anatomicalWristPx);
+  let topWidthRatio = 1.04;
+  let bottomWidthRatio = 0.96;
+  let silhouetteConfidence = 0;
+
+  if (
+    wristSilhouette &&
+    wristSilhouette.confidence >= 0.28 &&
+    wristSilhouette.measuredWristWidthPx > 20
+  ) {
+    const scaleFactor =
+      wristSilhouette.stageW > 0 ? stageW / wristSilhouette.stageW : 1;
+    const measuredW = wristSilhouette.measuredWristWidthPx * scaleFactor;
+    const measuredShiftPx = wristSilhouette.centerShiftAlongCrossPx * scaleFactor;
+    const blend = Math.max(0.35, Math.min(0.82, wristSilhouette.confidence * 0.9));
+
+    rawWristWidthPx = anatomicalWristPx * (1 - blend) + measuredW * blend;
+    topWidthRatio = wristSilhouette.topWidthRatio;
+    bottomWidthRatio = wristSilhouette.bottomWidthRatio;
+    silhouetteConfidence = wristSilhouette.confidence;
+
+    // Gently shift wrist center onto true skin midline along the cross-wrist vector
+    const clampedShift = Math.max(
+      -rawWristWidthPx * 0.18,
+      Math.min(rawWristWidthPx * 0.18, measuredShiftPx * blend)
+    );
+    const angleRad = (wristAngle * Math.PI) / 180;
+    wristShifted = {
+      x: wristShifted.x + ((Math.cos(angleRad) * clampedShift) / Math.max(1, stageW)) * 100,
+      y: wristShifted.y + ((Math.sin(angleRad) * clampedShift) / Math.max(1, stageH)) * 100,
+    };
+  }
 
   // Адаптивное EMA-сглаживание: в покое гасит микродрожание, при движении руки догоняет без лага
   const ringSmoothed = adaptiveEmaPoint(
@@ -1728,9 +1874,58 @@ export function computeHandJewelryAnchors(params: {
   );
   const perspectiveScaleX = adaptiveEmaNumber(
     prev?.bracelet.perspectiveScaleX,
-    rawHandPerspectiveX,
+    Math.min(rawHandPerspectiveX, ellipseProjectedRatio),
     alpha,
     { minAlpha: 0.14, maxAlpha: 0.48, lowThreshold: 0.015, highThreshold: 0.12 }
+  );
+  const wristYawDeg = adaptiveEmaNumber(
+    prev?.bracelet.wristYawDeg,
+    rawWristYawDeg,
+    alpha,
+    CAMERA_EMA_TUNING.angle
+  );
+  const wristPitchDeg = adaptiveEmaNumber(
+    prev?.bracelet.wristPitchDeg,
+    rawWristPitchDeg,
+    alpha,
+    CAMERA_EMA_TUNING.angle
+  );
+
+  // Compute wrist/hand landmark confidence (0..1) for temporal gating & jump protection
+  const keyIndices = [0, 1, 5, 9, 13, 17];
+  let inFrameScore = 0;
+  let finiteZCount = 0;
+  for (const idx of keyIndices) {
+    const lm = landmarks[idx];
+    if (
+      lm &&
+      Number.isFinite(lm.x) &&
+      Number.isFinite(lm.y) &&
+      lm.x >= 0.01 &&
+      lm.x <= 0.99 &&
+      lm.y >= 0.01 &&
+      lm.y <= 0.99
+    ) {
+      // Softly penalize landmarks touching the immediate frame edge
+      const margin = Math.min(lm.x, 1 - lm.x, lm.y, 1 - lm.y);
+      inFrameScore += margin >= 0.04 ? 1 : 0.65;
+    }
+    if (lm && typeof lm.z === 'number' && Number.isFinite(lm.z)) {
+      finiteZCount++;
+    }
+  }
+  const frameRatio = inFrameScore / keyIndices.length;
+  const spanRatio = palmSpanCrossPx / Math.max(12, palmLenPx);
+  const geometrySanity =
+    palmPx >= 24 && spanRatio >= 0.28 && spanRatio <= 1.55
+      ? 1
+      : palmPx >= 14
+        ? 0.55
+        : 0.25;
+  const zQuality = finiteZCount === keyIndices.length ? 1 : 0.85;
+  const landmarkConfidence = Math.max(
+    0.1,
+    Math.min(1, frameRatio * 0.62 + geometrySanity * 0.28 + zQuality * 0.1)
   );
 
   return {
@@ -1740,7 +1935,7 @@ export function computeHandJewelryAnchors(params: {
       rollDeg: adaptiveEmaAngleDeg(prev?.ring.rollDeg, ringAngle, alpha),
       pxPerMm,
       fingerWidthPx,
-      perspectiveScaleX,
+      perspectiveScaleX: rawHandPerspectiveX,
     },
     allFingers,
     bracelet: {
@@ -1750,6 +1945,13 @@ export function computeHandJewelryAnchors(params: {
       pxPerMm,
       wristWidthPx,
       perspectiveScaleX,
+      wristYawDeg,
+      wristPitchDeg,
+      wristDepthRatio,
+      topWidthRatio,
+      bottomWidthRatio,
+      silhouetteConfidence,
+      landmarkConfidence,
     },
   };
 }
@@ -1971,6 +2173,37 @@ export interface RingWrapGeometry {
   contactShadowWidthPct: number;
   /** Вертикальное смещение контактной тени под нижнюю кромку ободка (в долях высоты спрайта) */
   contactShadowOffsetY: number;
+}
+
+/**
+ * 3D Wrist Wrap & Occlusion Geometry for Bracelet 2.0 (shared identically across
+ * STUDIO hand model, PHOTO user uploads, and handleDownloadSnapshot export).
+ */
+export interface BraceletWrapGeometry {
+  /** Measured anatomical / silhouette wrist width on stage in pixels */
+  wristWidthPx: number;
+  /** Final calibrated outer bracelet width in pixels */
+  braceletWidthPx: number;
+  /** Radial clearance ratio between bracelet inner surface and wrist skin (1.02..1.16) */
+  clearanceRatio: number;
+  /** Signed 3D hand yaw around forearm axis in degrees (-38..+38) */
+  wristYawDeg: number;
+  /** Signed 3D hand pitch tilt toward/away from camera in degrees (-28..+28) */
+  wristPitchDeg: number;
+  /** Elliptical wrist cross-section depth-to-width ratio (default ~0.66) */
+  wristDepthRatio: number;
+  /** Upper forearm taper ratio relative to wrist center */
+  topWidthRatio: number;
+  /** Lower forearm taper ratio relative to wrist center */
+  bottomWidthRatio: number;
+  /** Physical bracelet length in cm (when known) */
+  braceletLengthCm?: number | null;
+  /** Physical bracelet band width in mm (when known) */
+  bandWidthMm?: number | null;
+  /** Pixels per millimeter at the wrist plane */
+  pxPerMm?: number | null;
+  /** Overall hand/wrist landmark tracking confidence (0..1) */
+  landmarkConfidence?: number;
 }
 
 export const STANDARD_CHAIN_LENGTHS_CM = [
@@ -2365,6 +2598,8 @@ export interface JewelryPlacementInstance {
   opacity?: number;
   /** Геометрия обхвата пальца (заполняется для RINGS) */
   ringWrap?: RingWrapGeometry;
+  /** 3D-геометрия обхвата и окклюзии запястья (заполняется для BRACELETS 2.0) */
+  braceletWrap?: BraceletWrapGeometry;
   /** Выбранная длина цепочки в см (заполняется для CHAINS) */
   chainLengthCm?: number;
   /** Целевое соотношение высоты свисания к ширине шеи (заполняется для CHAINS) */
@@ -2404,6 +2639,7 @@ export interface ComputeJewelryPlacementsParams {
     source?: string;
     widthMm?: number | null;
     heightMm?: number | null;
+    lengthCm?: number | null;
     baseAngleDeg?: number | null;
     defaultScale?: number | null;
     /** Выбранная или базовая длина цепочки в см (35..80) */
@@ -2423,6 +2659,10 @@ export interface ComputeJewelryPlacementsParams {
     hand?: HandJewelryAnchors | null;
     pose?: PoseJewelryAnchors | null;
   };
+  /** Optional silhouette profile for the studio hand model */
+  studioWristSilhouette?: WristSilhouetteProfile | null;
+  /** Optional internal bracelet calibration overrides */
+  braceletCalibration?: Partial<BraceletCalibrationConfig> | null;
 }
 
 const UNIFIED_SLOT_REFERENCE_WIDTH_MM: Record<PlacementSlot, number> = {
@@ -2491,12 +2731,18 @@ export function computeJewelryPlacements(
     product,
     spriteMeta,
     anchors,
+    studioWristSilhouette,
+    braceletCalibration,
   } = params;
 
   const activeFaceAnchors = anchors?.face ?? null;
   const activeHandAnchors = anchors?.hand ?? null;
   const activePoseAnchors = anchors?.pose ?? null;
   const useTrackedMedia = sourceMode === 'PHOTO';
+  const brCal = {
+    ...getBraceletCalibration(),
+    ...(braceletCalibration ?? {}),
+  };
 
   const safeDefaultScale = Math.max(0.1, defaultSlotScale || 1);
   const userScaleRatio = tr.scale / safeDefaultScale;
@@ -2701,15 +2947,39 @@ export function computeJewelryPlacements(
       if (slot === 'BRACELETS') {
         const braceletAnchor = activeHandAnchors.bracelet;
         const baseAngle = spriteMeta?.braceletBaseAngleDeg ?? 0;
+        const effectiveWristW = braceletAnchor.wristWidthPx * brCal.wristWidthMultiplier;
+        const braceletWidthPx = computeBraceletWidthPx(braceletAnchor.wristWidthPx, {
+          lengthCm: product.lengthCm,
+          widthMm: product.widthMm,
+          calibration: brCal,
+        });
+        const clearanceRatio = Math.max(
+          1.03,
+          Math.min(1.16, braceletWidthPx / Math.max(24, effectiveWristW))
+        );
         instances.push({
           keySuffix: 'HB',
-          xPct: braceletAnchor.xPct + tr.fitOffsetX,
-          yPct: braceletAnchor.yPct + tr.fitOffsetY,
-          rollDeg: braceletAnchor.rollDeg - baseAngle + tr.rotationDeg,
-          // Та же единая формула ширины браслета, что и в STUDIO
-          widthPx: computeBraceletWidthPx(braceletAnchor.wristWidthPx),
+          xPct: braceletAnchor.xPct + tr.fitOffsetX + brCal.positionOffsetX,
+          yPct: braceletAnchor.yPct + tr.fitOffsetY + brCal.positionOffsetY,
+          rollDeg:
+            braceletAnchor.rollDeg - baseAngle + tr.rotationDeg + brCal.rotationOffsetDeg,
+          widthPx: braceletWidthPx,
           scale: userScaleRatio,
           perspectiveScaleX: braceletAnchor.perspectiveScaleX,
+          braceletWrap: {
+            wristWidthPx: effectiveWristW,
+            braceletWidthPx,
+            clearanceRatio,
+            wristYawDeg: braceletAnchor.wristYawDeg ?? 0,
+            wristPitchDeg: (braceletAnchor.wristPitchDeg ?? 0) + brCal.pitchOffsetDeg,
+            wristDepthRatio: brCal.occlusionDepth,
+            topWidthRatio: braceletAnchor.topWidthRatio ?? 1.04,
+            bottomWidthRatio: braceletAnchor.bottomWidthRatio ?? 0.96,
+            braceletLengthCm: product.lengthCm,
+            bandWidthMm: product.widthMm,
+            pxPerMm: braceletAnchor.pxPerMm,
+            landmarkConfidence: braceletAnchor.landmarkConfidence ?? 0.9,
+          },
         });
         return instances;
       }
@@ -2752,13 +3022,79 @@ export function computeJewelryPlacements(
 
     if (slot === 'BRACELETS') {
       const baseAngle = spriteMeta?.braceletBaseAngleDeg ?? 0;
+      let baseWristWidthPx = handMetrics.wristWidthPx;
+      let studioCenterShiftXPct = 0;
+      let topWidthRatio = 1.05;
+      let bottomWidthRatio = 0.97;
+
+      if (
+        studioWristSilhouette &&
+        studioWristSilhouette.confidence >= 0.3 &&
+        studioWristSilhouette.measuredWristWidthPx > 20
+      ) {
+        const scaleFactor =
+          studioWristSilhouette.stageW > 0
+            ? stageW / studioWristSilhouette.stageW
+            : 1;
+        const rawMeasuredW = studioWristSilhouette.measuredWristWidthPx * scaleFactor;
+        // Shadow-robust studio guardrail: directional shadows on studio wrist flanks must never
+        // shrink the measured wrist narrower than 95% of anatomical studio width.
+        const measuredW = Math.max(
+          handMetrics.wristWidthPx * 0.95,
+          Math.min(handMetrics.wristWidthPx * 1.08, rawMeasuredW)
+        );
+        const blend = Math.min(0.65, studioWristSilhouette.confidence * 0.72);
+        baseWristWidthPx = handMetrics.wristWidthPx * (1 - blend) + measuredW * blend;
+        studioCenterShiftXPct = Math.max(
+          -1.5,
+          Math.min(
+            1.5,
+            ((studioWristSilhouette.centerShiftAlongCrossPx * scaleFactor * blend) /
+              Math.max(1, stageW)) *
+              100
+          )
+        );
+        topWidthRatio = studioWristSilhouette.topWidthRatio;
+        bottomWidthRatio = studioWristSilhouette.bottomWidthRatio;
+      }
+
+      const effectiveWristW = baseWristWidthPx * brCal.wristWidthMultiplier;
+      const braceletWidthPx = computeBraceletWidthPx(baseWristWidthPx, {
+        lengthCm: product.lengthCm,
+        widthMm: product.widthMm,
+        calibration: brCal,
+      });
+      const clearanceRatio = Math.max(
+        1.03,
+        Math.min(1.16, braceletWidthPx / Math.max(24, effectiveWristW))
+      );
+
       instances.push({
         keySuffix: 'SW',
-        xPct: handMetrics.wristXPct + tr.fitOffsetX,
-        yPct: handMetrics.wristYPct + tr.fitOffsetY,
-        rollDeg: handMetrics.wristAngleDeg - baseAngle + tr.rotationDeg,
-        widthPx: computeBraceletWidthPx(handMetrics.wristWidthPx),
+        xPct:
+          handMetrics.wristXPct +
+          studioCenterShiftXPct +
+          tr.fitOffsetX +
+          brCal.positionOffsetX,
+        yPct: handMetrics.wristYPct + tr.fitOffsetY + brCal.positionOffsetY,
+        rollDeg:
+          handMetrics.wristAngleDeg - baseAngle + tr.rotationDeg + brCal.rotationOffsetDeg,
+        widthPx: braceletWidthPx,
         scale: userScaleRatio,
+        braceletWrap: {
+          wristWidthPx: effectiveWristW,
+          braceletWidthPx,
+          clearanceRatio,
+          wristYawDeg: -2.5,
+          wristPitchDeg: brCal.pitchOffsetDeg,
+          wristDepthRatio: brCal.occlusionDepth,
+          topWidthRatio,
+          bottomWidthRatio,
+          braceletLengthCm: product.lengthCm,
+          bandWidthMm: product.widthMm,
+          pxPerMm: handMetrics.pxPerMm,
+          landmarkConfidence: 1.0,
+        },
       });
       return instances;
     }

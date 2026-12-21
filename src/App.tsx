@@ -75,6 +75,8 @@ import {
 } from './types/jewelry';
 import {
   CartItemInput,
+  extractCheckoutErrorMessage,
+  findMatchingVariant,
   OrderItemSnapshotInput,
   submitOrderWithReserve,
 } from './services/checkout';
@@ -471,7 +473,13 @@ export default function App() {
       let changed = false;
       const next: Record<string, ArLayerValidationState> = { ...prev };
       for (const p of products) {
-        const cached = getCachedArLayerState(p.arContract?.layers?.primary);
+        const arUrl =
+          p.arContract?.layers?.primary ||
+          p.tryonSpriteUrl ||
+          p.tryonSpriteLeftUrl ||
+          p.tryonSpriteRightUrl ||
+          '';
+        const cached = getCachedArLayerState(arUrl);
         if (next[p.id] !== cached) {
           // Keep already-validated state if we already know it's valid
           if (next[p.id] === 'valid' && cached === 'checking') continue;
@@ -483,7 +491,12 @@ export default function App() {
     });
 
     for (const p of products) {
-      const primaryUrl = p.arContract?.layers?.primary;
+      const primaryUrl =
+        p.arContract?.layers?.primary ||
+        p.tryonSpriteUrl ||
+        p.tryonSpriteLeftUrl ||
+        p.tryonSpriteRightUrl ||
+        '';
       if (!primaryUrl) continue;
       if (getCachedArLayerState(primaryUrl) !== 'checking') continue;
       toCheck.push({ id: p.id, url: primaryUrl });
@@ -529,8 +542,9 @@ export default function App() {
       effectiveCartItems.reduce((sum, ci) => {
         const prod = productsById.get(ci.productId);
         if (!prod) return sum;
-        const matchedVariant = prod.variants?.find(
-          (v) => v.variant_size === ci.selectedSize
+        const matchedVariant = findMatchingVariant(
+          prod.variants,
+          ci.selectedSize
         );
         const unitPrice = matchedVariant
           ? Math.round(matchedVariant.retail_price)
@@ -544,9 +558,16 @@ export default function App() {
     ? (productsById.get(detailProductId) ?? null)
     : null;
 
-  const selectedArProduct = selectedArProductId
-    ? (productsById.get(selectedArProductId) ?? null)
-    : null;
+  const arCapableProducts = useMemo(
+    () => products.filter((p) => arValidity[p.id] === 'valid'),
+    [products, arValidity]
+  );
+
+  const selectedArProduct = useMemo(() => {
+    if (!selectedArProductId) return null;
+    if (arValidity[selectedArProductId] !== 'valid') return null;
+    return productsById.get(selectedArProductId) ?? null;
+  }, [selectedArProductId, arValidity, productsById]);
 
   const handleLanguageChange = async (nextLang: AppLanguage) => {
     setLang(nextLang);
@@ -774,6 +795,7 @@ export default function App() {
     openTestPack = false
   ) => {
     if (product) {
+      if (arValidity[product.id] !== 'valid') return;
       setSelectedArProductId(product.id);
       recordRecentlyTried(product.id);
     }
@@ -1002,7 +1024,7 @@ export default function App() {
                   theme={theme}
                   onToggleTheme={toggleTheme}
                   onChangeLang={(next) => void handleLanguageChange(next)}
-                  products={products}
+                  products={arCapableProducts}
                   selectedProduct={selectedArProduct}
                   favoriteIds={favoriteIds}
                   recentlyTriedIds={recentlyTriedIds}
@@ -1154,10 +1176,33 @@ export default function App() {
 
                     for (const ci of effectiveCartItems) {
                       const prod = productsById.get(ci.productId);
-                      const variant =
-                        prod?.variants?.find(
-                          (v) => v.variant_size === ci.selectedSize
-                        ) ?? prod?.variants?.[0];
+                      const variant = findMatchingVariant(
+                        prod?.variants,
+                        ci.selectedSize
+                      );
+
+                      if (
+                        prod?.source === 'supabase' &&
+                        prod.variants &&
+                        prod.variants.length > 0 &&
+                        !variant
+                      ) {
+                        const prodTitle = formatProductName(prod, lang);
+                        const availSizes = prod.variants
+                          .map((v) => v.variant_size)
+                          .filter(Boolean)
+                          .join(', ');
+                        const mismatchMsg =
+                          lang === 'UA'
+                            ? `Обраний розмір «${ci.selectedSize}» для «${prodTitle}» не знайдено серед варіантів (${availSizes}). Оберіть розмір ще раз.`
+                            : `Выбранный размер «${ci.selectedSize}» для «${prodTitle}» не найден среди вариантов (${availSizes}). Выберите размер заново.`;
+                        console.error('[LoveLook Checkout] Variant mismatch:', {
+                          productId: ci.productId,
+                          selectedSize: ci.selectedSize,
+                          variants: prod.variants,
+                        });
+                        return { ok: false, error: mismatchMsg };
+                      }
 
                       const unitPrice = variant
                         ? Math.round(Number(variant.retail_price))
@@ -1193,7 +1238,12 @@ export default function App() {
 
                     const deliveryAddress =
                       form.deliveryMethod === 'SELF_PICKUP'
-                        ? form.pickupLocation
+                        ? [
+                            form.pickupPointLabel || form.pickupLocation,
+                            form.comment,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')
                         : [form.city, form.branchOrAddress, form.comment]
                             .filter(Boolean)
                             .join(', ');
@@ -1256,10 +1306,11 @@ export default function App() {
 
                         void refreshSupabaseCatalog();
                       } catch (err: unknown) {
-                        const message =
-                          err instanceof Error
-                            ? err.message
-                            : t(lang, 'outOfStockCheckoutError');
+                        console.error(
+                          '[LoveLook Checkout] onPlaceOrder failed:',
+                          err
+                        );
+                        const message = extractCheckoutErrorMessage(err, lang);
                         void refreshSupabaseCatalog();
                         return { ok: false, error: message };
                       }
@@ -1274,6 +1325,10 @@ export default function App() {
                         productsById,
                         guestAccessCode,
                         ...form,
+                        branchOrAddress:
+                          form.deliveryMethod === 'SELF_PICKUP'
+                            ? form.pickupPointLabel || form.branchOrAddress
+                            : form.branchOrAddress,
                       });
                       return {
                         ...firestoreRes,
@@ -1283,7 +1338,10 @@ export default function App() {
 
                     return {
                       ok: false,
-                      error: t(lang, 'outOfStockCheckoutError'),
+                      error:
+                        lang === 'UA'
+                          ? 'Кошик порожній або не вдалося визначити товари для замовлення.'
+                          : 'Корзина пуста или не удалось определить товары для заказа.',
                     };
                   }}
                   onGoToCatalog={() => setActiveTab('CATALOG')}

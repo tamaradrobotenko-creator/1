@@ -45,6 +45,21 @@
   scrollbar-width: none;
 }
 
+@keyframes ll-pendulum-sway {
+  0%,
+  100% {
+    transform: rotate(calc(var(--ll-sway-deg, 1.1deg) * -1));
+  }
+  50% {
+    transform: rotate(var(--ll-sway-deg, 1.1deg));
+  }
+}
+
+.ll-pendulum-sway {
+  animation: ll-pendulum-sway 3.4s ease-in-out infinite;
+  will-change: transform;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
