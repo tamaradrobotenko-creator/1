@@ -98,6 +98,7 @@ import {
 import {
   BraceletCalibrationConfig,
   getBraceletCalibration,
+  isBp001Bracelet,
   subscribeBraceletCalibration,
 } from '../utils/braceletCalibration';
 import {
@@ -3826,6 +3827,19 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
         studioWristSilhouette,
         braceletCalibration: braceletCal,
       });
+      // The fixed HAND photo is off-center at the BP001 band line.
+      // Use wrist-relative corrections in both preview and snapshot coordinates.
+      if (slot === 'BRACELETS' && sourceMode === 'STUDIO' && studioPreset === 'HAND' &&
+          isBp001Bracelet({ productSku: product.ourSku, productId: product.id })) {
+        for (const item of placements) {
+          const wrap = item.braceletWrap;
+          if (!wrap || stageW <= 0) continue;
+          item.xPct += 3.5 * wrap.wristWidthPx / stageW;
+          item.widthPx *= 0.94;
+          wrap.braceletWidthPx = item.widthPx;
+          wrap.wristWidthPx *= 0.94;
+        }
+      }
       return plan ? placeEars(product, placements, studioEar, stageSize.width || stageW, stageSize.height || stageH) : placements;
     },
     [
