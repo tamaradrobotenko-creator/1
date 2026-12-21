@@ -1,3 +1,4 @@
+import { prepareBraceletPhoto } from '../lib/braceletPhoto';
 import { calibration } from '../lib/earringSides';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -111,7 +112,7 @@ import { SUPABASE_MEDIA_BUCKET, supabase } from '../lib/supabase';
 import { AppLanguage, CatalogProduct } from '../types/jewelry';
 import { generateShortSequentialSku, buildVariantSku } from '../utils/sku';
 import {
-  prepareCleanBraceletUploadSprite,
+
   removeBackgroundFast,
   trimTransparentPng,
 } from '../utils/spriteProcessing';
@@ -1645,8 +1646,21 @@ export const SmartProductStudio: React.FC<SmartProductStudioProps> = ({
   };
 
   // Non-destructive AR background removal using existing spriteProcessing.ts utilities
-  const handlePrepareArFromSource = useCallback(async () => {
-    const src = arSourceMode === 'technical' && technicalArPhotoUrl ? technicalArPhotoUrl : storefrontSourceUrl;
+  const photoSource = arSourceMode === 'technical' ? technicalArPhotoUrl
+    : arSourceMode === 'storefront' ? storefrontSourceUrl : '';
+  const [candidate, setCandidate] = useState<Awaited<ReturnType<typeof prepareBraceletPhoto>> | null>(null);
+  const [split, setSplit] = useState(50);
+  const [zoom, setZoom] = useState(false);
+  const requestId = useRef(0);
+  useEffect(() => {
+    setCandidate(null);
+    return () => { requestId.current++; };
+  }, [photoSource, category, productId, arActiveSide, activeArUrl, arSourceMode]);
+
+  const handlePrepareArFromSource = async () => {
+    const src = photoSource;
+    const id = ++requestId.current;
+    setCandidate(null);
     if (!src) {
       const msg = isUa
         ? 'Спочатку завантажте фото товару в розділі 02.'
@@ -1660,22 +1674,23 @@ export const SmartProductStudio: React.FC<SmartProductStudioProps> = ({
     setArError(null);
     try {
       const resp = await fetch(src);
+      if (!resp.ok) throw Error('photo');
       const rawBlob = await resp.blob();
-      const origDataUrl = await new Promise<string>((resolve) => {
-        const fr = new FileReader();
-        fr.onload = () => resolve(typeof fr.result === 'string' ? fr.result : src);
-        fr.readAsDataURL(rawBlob);
-      });
       const noBg = await removeBackgroundFast(rawBlob);
-      let finalBlob: Blob;
+      if (id !== requestId.current) return;
       if (category === 'bracelet') {
-        const clean = await prepareCleanBraceletUploadSprite(noBg, { maxDim: 1280 });
-        finalBlob = clean.blob;
-      } else {
-        finalBlob = await trimTransparentPng(noBg, true);
+        const preview = await prepareBraceletPhoto(rawBlob, noBg);
+        if (id !== requestId.current) return;
+        setSplit(50);
+        setZoom(false);
+        setCandidate(preview);
+        return;
       }
+      const origDataUrl = await blobToDataUrl(rawBlob);
+      const finalBlob = await trimTransparentPng(noBg, true);
       const outDataUrl = await blobToDataUrl(finalBlob);
       const outHash = await computeDataUrlContentHash(outDataUrl);
+      if (id !== requestId.current) return;
       setActiveArUrl(outDataUrl, origDataUrl, outHash);
       setArNotice(
         isUa
@@ -1691,7 +1706,7 @@ export const SmartProductStudio: React.FC<SmartProductStudioProps> = ({
     } finally {
       setArBusy(false);
     }
-  }, [arSourceMode, technicalArPhotoUrl, storefrontSourceUrl, category, isUa, arActiveSide]);
+  };
 
   const handleUploadArPng = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -4239,7 +4254,7 @@ export const SmartProductStudio: React.FC<SmartProductStudioProps> = ({
               <button
                 type="button"
                 onClick={() => void handlePrepareArFromSource()}
-                disabled={arBusy || (!storefrontSourceUrl && !technicalArPhotoUrl)}
+                disabled={arBusy || !photoSource}
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#E5C158] text-black text-xs font-semibold disabled:opacity-45"
               >
                 {arBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Scissors className="w-3.5 h-3.5" />}
@@ -4262,6 +4277,33 @@ export const SmartProductStudio: React.FC<SmartProductStudioProps> = ({
               )}
             </div>
 
+            {candidate && (
+              <section className="space-y-3 rounded-xl border border-[#E5C158]/40 p-3 text-xs">
+                <div className="flex justify-between gap-2">
+                  <strong>{isUa ? 'Зліва фото · справа AR' : 'Слева фото · справа AR'} · {candidate.width} × {candidate.height} px</strong>
+                  <button type="button" className="text-[#E5C158]" onClick={() => setZoom(!zoom)}>
+                    {zoom ? (isUa ? 'Вмістити' : 'Вместить') : '3×'}
+                  </button>
+                </div>
+                <div className="max-h-[50vh] overflow-auto rounded-lg bg-zinc-700">
+                  <div className="relative" style={{width: zoom ? '300%' : '100%'}}>
+                    <img src={candidate.png} className="block w-full" alt="AR" />
+                    <img src={candidate.original} className="absolute inset-0 w-full" alt=""
+                      style={{clipPath: 'inset(0 ' + (100-split) + '% 0 0)'}} />
+                    <div className="absolute inset-y-0 w-px bg-yellow-300" style={{left: split+'%'}} />
+                  </div>
+                </div>
+                <input type="range" min={0} max={100} value={split} className="w-full accent-[#E5C158]"
+                  aria-label={isUa ? 'Порівняти з фото' : 'Сравнить с фото'} onChange={e=>setSplit(Number(e.target.value))} />
+                {candidate.edge && <p className="text-amber-300">{isUa ? 'Маска торкається краю фото. Перевірте кінці браслета.' : 'Маска касается края фото. Проверьте концы браслета.'}</p>}
+                <p>{isUa ? 'Перевірте камені, ланки й застібку. Після застосування можна виправити маску.' : 'Проверьте камни, звенья и застёжку. После применения можно исправить маску.'}</p>
+                <button type="button" className="rounded-lg bg-[#E5C158] p-2 text-black" onClick={()=>{
+                  setActiveArUrl(candidate.png,candidate.original);
+                  setCandidate(null);
+                }}>{isUa ? 'Застосувати до картки' : 'Применить к карточке'}</button>
+                <button type="button" className="ml-3 p-2" onClick={()=>setCandidate(null)}>{isUa ? 'Скасувати' : 'Отмена'}</button>
+              </section>
+            )}
             {arNotice && <p className="text-xs text-amber-200">{arNotice}</p>}
             {arError && (
               <p className="text-xs text-red-300 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2">
@@ -5072,11 +5114,12 @@ export const SmartProductStudio: React.FC<SmartProductStudioProps> = ({
       {maskEditorOpen && activeArUrl && (
         <SmartStudioArMaskEditor
           lang={lang}
+          maxDim={category === 'bracelet' ? 2048 : 960}
           sourceUrl={activeArSource}
           workingUrl={activeArUrl}
           onClose={() => setMaskEditorOpen(false)}
-          onApply={(dataUrl, rotDeg) => {
-            setActiveArUrl(dataUrl);
+          onApply={(dataUrl, rotDeg, alignedSource) => {
+            setActiveArUrl(dataUrl, alignedSource);
             if (Math.abs(rotDeg) > 0.1) setActiveCal({ ...activeCal, rotationDeg: 0 });
             setMaskEditorOpen(false);
           }}

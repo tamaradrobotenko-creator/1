@@ -8,8 +8,9 @@ interface SmartStudioArMaskEditorProps {
   sourceUrl: string;
   /** Current masked/transparent working PNG */
   workingUrl: string;
+  maxDim?: number;
   onClose: () => void;
-  onApply: (dataUrl: string, rotationAppliedDeg: number) => void;
+  onApply: (dataUrl: string, rotationAppliedDeg: number, alignedSource?: string) => void;
 }
 
 type ToolMode = 'erase' | 'restore';
@@ -25,6 +26,7 @@ export const SmartStudioArMaskEditor: React.FC<SmartStudioArMaskEditorProps> = (
   lang,
   sourceUrl,
   workingUrl,
+  maxDim = 960,
   onClose,
   onApply,
 }) => {
@@ -57,7 +59,6 @@ export const SmartStudioArMaskEditor: React.FC<SmartStudioArMaskEditorProps> = (
         loadImageEl(sourceUrl || workingUrl),
         loadImageEl(useOriginalSource ? sourceUrl || workingUrl : workingUrl || sourceUrl),
       ]);
-      const maxDim = 960;
       const scale = Math.min(1, maxDim / Math.max(workImg.naturalWidth, workImg.naturalHeight, 1));
       const w = Math.max(1, Math.round(workImg.naturalWidth * scale));
       const h = Math.max(1, Math.round(workImg.naturalHeight * scale));
@@ -93,7 +94,7 @@ export const SmartStudioArMaskEditor: React.FC<SmartStudioArMaskEditorProps> = (
 
   useEffect(() => {
     void resetToWorking(false);
-  }, [workingUrl, sourceUrl]);
+  }, [workingUrl, sourceUrl, maxDim]);
 
   const getCanvasPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -182,27 +183,23 @@ export const SmartStudioArMaskEditor: React.FC<SmartStudioArMaskEditorProps> = (
   const handleApply = () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    let exportCanvas = canvas;
-    if (Math.abs(rotationDeg) > 0.1) {
+    const exportLayer = (layer: HTMLCanvasElement) => {
+      if (Math.abs(rotationDeg) <= 0.1) return layer.toDataURL('image/png');
       const rad = (rotationDeg * Math.PI) / 180;
       const cos = Math.abs(Math.cos(rad));
       const sin = Math.abs(Math.sin(rad));
-      const rw = Math.ceil(canvas.width * cos + canvas.height * sin);
-      const rh = Math.ceil(canvas.width * sin + canvas.height * cos);
       const rot = document.createElement('canvas');
-      rot.width = rw;
-      rot.height = rh;
-      const rCtx = rot.getContext('2d');
-      if (rCtx) {
-        rCtx.translate(rw / 2, rh / 2);
-        rCtx.rotate(rad);
-        rCtx.drawImage(canvas, -canvas.width / 2, -canvas.height / 2);
-      }
-      exportCanvas = rot;
-    }
+      rot.width = Math.ceil(layer.width * cos + layer.height * sin);
+      rot.height = Math.ceil(layer.width * sin + layer.height * cos);
+      const ctx = rot.getContext('2d')!;
+      ctx.translate(rot.width / 2, rot.height / 2);
+      ctx.rotate(rad);
+      ctx.drawImage(layer, -layer.width / 2, -layer.height / 2);
+      return rot.toDataURL('image/png');
+    };
     try {
-      const out = exportCanvas.toDataURL('image/png');
-      onApply(out, rotationDeg);
+      const orig = origCanvasRef.current;
+      onApply(exportLayer(canvas), rotationDeg, maxDim === 2048 && orig ? exportLayer(orig) : undefined);
     } catch {
       setError(
         isUa
