@@ -2134,6 +2134,22 @@ function buildRearBraceletBandCanvas(
 }
 
 const bracelet3DAssetsCache = new Map<string, Promise<Bracelet3DAssets | null>>();
+// Discard transient editor images when the preview closes. Published URLs remain cached.
+export function releaseDraftBracelet(url: string) {
+  if (!url.startsWith('data:image/')) return;
+  spriteBlobFetchCache.delete(url);
+  for (const key of bracelet3DAssetsCache.keys()) {
+    if (key.startsWith(url + '|')) bracelet3DAssetsCache.delete(key);
+  }
+  for (const [key, pending] of braceletNormCache) {
+    if (!key.startsWith(url + '|')) continue;
+    braceletNormCache.delete(key);
+    void pending.then(result => {
+      if (result?.blobUrl) URL.revokeObjectURL(result.blobUrl);
+    });
+  }
+}
+
 
 /**
  * Prepares a cached, horizontally leveled, de-arched 3D bracelet texture & PBR relief map set

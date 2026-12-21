@@ -129,6 +129,8 @@ import {
 } from './SmartDictionaryModal';
 import { SmartStudioArMaskEditor } from './SmartStudioArMaskEditor';
 
+const BraceletDraftPreview = React.lazy(() => import('./BraceletDraftPreview').then(m => ({default:m.BraceletDraftPreview})));
+
 export interface SmartProductStudioProps {
   canManageCosts?: boolean;
   lang: AppLanguage;
@@ -1648,14 +1650,26 @@ export const SmartProductStudio: React.FC<SmartProductStudioProps> = ({
   // Non-destructive AR background removal using existing spriteProcessing.ts utilities
   const photoSource = arSourceMode === 'technical' ? technicalArPhotoUrl
     : arSourceMode === 'storefront' ? storefrontSourceUrl : '';
+  useEffect(() => {
+    if (category === 'bracelet' && arPreviewBg === 'model') setArPreviewBg('checker');
+  }, [category, arPreviewBg]);
+  const [wristPreview, setWristPreview] = useState<'candidate' | 'current' | null>(null);
   const [candidate, setCandidate] = useState<Awaited<ReturnType<typeof prepareBraceletPhoto>> | null>(null);
   const [split, setSplit] = useState(50);
   const [zoom, setZoom] = useState(false);
   const requestId = useRef(0);
   useEffect(() => {
     setCandidate(null);
+    setWristPreview(null);
     return () => { requestId.current++; };
   }, [photoSource, category, productId, arActiveSide, activeArUrl, arSourceMode]);
+
+  const applyBracelet = () => {
+    if (!candidate) return;
+    setActiveArUrl(candidate.png, candidate.original);
+    setCandidate(null);
+    setWristPreview(null);
+  };
 
   const handlePrepareArFromSource = async () => {
     const src = photoSource;
@@ -4297,12 +4311,19 @@ export const SmartProductStudio: React.FC<SmartProductStudioProps> = ({
                   aria-label={isUa ? 'Порівняти з фото' : 'Сравнить с фото'} onChange={e=>setSplit(Number(e.target.value))} />
                 {candidate.edge && <p className="text-amber-300">{isUa ? 'Маска торкається краю фото. Перевірте кінці браслета.' : 'Маска касается края фото. Проверьте концы браслета.'}</p>}
                 <p>{isUa ? 'Перевірте камені, ланки й застібку. Після застосування можна виправити маску.' : 'Проверьте камни, звенья и застёжку. После применения можно исправить маску.'}</p>
-                <button type="button" className="rounded-lg bg-[#E5C158] p-2 text-black" onClick={()=>{
-                  setActiveArUrl(candidate.png,candidate.original);
-                  setCandidate(null);
-                }}>{isUa ? 'Застосувати до картки' : 'Применить к карточке'}</button>
+                <button type="button" className="mr-2 mb-2 rounded-lg border border-[#E5C158] p-2 text-[#E5C158]"
+                  onClick={()=>setWristPreview('candidate')}>
+                  {isUa?'Приміряти на руці':'Примерить на руке'}
+                </button>
+                <button type="button" className="rounded-lg bg-[#E5C158] p-2 text-black" onClick={applyBracelet}>{isUa ? 'Застосувати до картки' : 'Применить к карточке'}</button>
                 <button type="button" className="ml-3 p-2" onClick={()=>setCandidate(null)}>{isUa ? 'Скасувати' : 'Отмена'}</button>
               </section>
+            )}
+            {category === 'bracelet' && arPrimaryUrl && (
+              <button type="button" className="rounded-lg border border-[#E5C158]/60 px-3 py-2 text-xs text-[#E5C158]"
+                onClick={()=>setWristPreview('current')}>
+                {isUa?'Приміряти поточний PNG на руці':'Примерить текущий PNG на руке'}
+              </button>
             )}
             {arNotice && <p className="text-xs text-amber-200">{arNotice}</p>}
             {arError && (
@@ -4333,7 +4354,11 @@ export const SmartProductStudio: React.FC<SmartProductStudioProps> = ({
                       <button
                         key={m}
                         type="button"
-                        onClick={() => setArPreviewBg(m)}
+                        disabled={m === 'model' && category === 'bracelet' && !arPrimaryUrl}
+                        onClick={() => {
+                          if (m === 'model' && category === 'bracelet') setWristPreview('current');
+                          else setArPreviewBg(m);
+                        }}
                         className={`px-2.5 py-1 rounded-lg text-[11px] border ${
                           arPreviewBg === m
                             ? 'border-[#E5C158] text-[#E5C158] bg-[#E5C158]/10 font-medium'
@@ -5111,6 +5136,14 @@ export const SmartProductStudio: React.FC<SmartProductStudioProps> = ({
         />
       )}
 
+      {wristPreview && category === 'bracelet' && (wristPreview === 'candidate' ? candidate : arPrimaryUrl) && (
+        <React.Suspense fallback={<p role="status">AR…</p>}>
+          <BraceletDraftPreview product={previewProduct} calibration={mainCal} lang={lang}
+            sprite={wristPreview === 'candidate' ? candidate!.png : arPrimaryUrl}
+            reference={wristPreview === 'candidate' ? photoSource : (arPrimarySource || storefrontSourceUrl)}
+            close={()=>setWristPreview(null)} apply={wristPreview === 'candidate' ? applyBracelet : undefined} />
+        </React.Suspense>
+      )}
       {maskEditorOpen && activeArUrl && (
         <SmartStudioArMaskEditor
           lang={lang}

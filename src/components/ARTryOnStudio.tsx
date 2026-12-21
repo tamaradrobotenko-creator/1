@@ -808,6 +808,9 @@ function defaultTransformForSlot(
 }
 
 interface ARTryOnStudioProps {
+  onDraftFidelity?: React.ComponentProps<typeof Bracelet3DOverlay>['onFidelityValidated'];
+  /** Isolated model-only stage for an unpublished bracelet. */
+  onDraftRender?: (status: '2D' | '3D' | 'error') => void;
   lang: AppLanguage;
   onChangeLang: (lang: AppLanguage) => void;
   theme?: ThemeMode;
@@ -843,6 +846,8 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
   bagTotalUah,
   arValidity,
   initialTestPack = false,
+  onDraftRender,
+  onDraftFidelity,
   onSelectProduct,
   onToggleFavorite,
   onOpenProductDetail,
@@ -4801,7 +4806,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
   };
 
   return (
-    <div className="relative w-full h-[calc(100dvh-54px)] md:h-[calc(100vh-5.5rem)] md:max-w-[540px] md:mx-auto md:my-2 md:rounded-[32px] md:border md:border-[#DDD4C4] dark:md:border-[#24232C] md:shadow-xl dark:md:shadow-none overflow-hidden bg-[#0A0A0D] select-none">
+    <div className={onDraftRender ? "relative h-full w-full overflow-hidden select-none" : "relative w-full h-[calc(100dvh-54px)] md:h-[calc(100vh-5.5rem)] md:max-w-[540px] md:mx-auto md:my-2 md:rounded-[32px] md:border md:border-[#DDD4C4] dark:md:border-[#24232C] md:shadow-xl dark:md:shadow-none overflow-hidden bg-[#0A0A0D] select-none"}>
       {/* Full-Bleed Live Stage */}
       <div
         ref={stageRef}
@@ -4871,6 +4876,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
               ref={studioBgImgRef}
               src={STUDIO_MODEL_IMAGES.HAND}
               alt="HAND"
+              onError={() => onDraftRender?.('error')}
               decoding="async"
               fetchPriority="high"
               referrerPolicy="no-referrer"
@@ -5008,7 +5014,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
                 earringVisual?.spriteUrl ||
                 chainVisual?.spriteUrl ||
                 rawSpriteSrc;
-              const useBracelet3D = isBraceletSlot && isBracelet3DWebGLAvailable();
+              const useBracelet3D = isBraceletSlot && isBracelet3DWebGLAvailable() && !(onDraftRender && bracelet2DFallbackActive);
               const isLayerPending =
                 (!useBracelet3D && Boolean(braceletVisual?.isPending)) ||
                 Boolean(ringVisual?.isPending) ||
@@ -5329,6 +5335,8 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
                           zoomScale={Math.max(1, stageZoom) * Math.max(1, inst.scale)}
                           calibration={braceletCal}
                           fallback2DSpriteUrl={braceletVisual?.spriteUrl || rawSpriteSrc}
+                          onFidelityValidated={onDraftFidelity}
+                          onReady={() => onDraftRender?.('3D')}
                           onFallback2D={() => setBracelet2DFallbackActive(true)}
                         />
                       </div>
@@ -5347,6 +5355,8 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
                     >
                       <img
                         src={spriteSrc}
+                        onLoad={() => onDraftRender?.('2D')}
+                        onError={() => onDraftRender?.('error')}
                         alt={product.name}
                         decoding="async"
                         referrerPolicy="no-referrer"
@@ -5484,7 +5494,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
           </div>
         )}
 
-        {/* Top & Bottom subtle contrast scrims anchored to viewport edges */}
+        {!onDraftRender && <>
         <div className="pointer-events-none absolute inset-x-0 top-0 h-20 bg-gradient-to-b from-black/52 via-black/14 to-transparent" />
         <div
           className={`pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t transition-all duration-200 ${
@@ -5495,6 +5505,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
                 : 'h-48 from-black/82 via-black/32 to-transparent'
           }`}
         />
+        </>}
       </div>
 
       {/* Floating Compact Stage Zoom Controls (Right Side) */}
@@ -5562,6 +5573,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
       </div>
       )}
 
+      {!onDraftRender && <>
       {/* Hidden File Inputs for Gallery Upload & Native Mobile Camera Capture */}
       <input
         ref={fileInputRef}
@@ -7451,6 +7463,7 @@ export const ARTryOnStudio: React.FC<ARTryOnStudioProps> = ({
           </div>,
           document.body
         )}
+      </>}
     </div>
   );
 };
