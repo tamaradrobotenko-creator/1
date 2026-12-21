@@ -918,6 +918,7 @@ export const SupabaseAdminScreen: React.FC<SupabaseAdminScreenProps> = ({
           />
         ) : section === 'ADD_PRODUCT' ? (
           <SmartProductStudio
+            canManageCosts={isAdmin}
             key={studioInstanceKey}
             lang={studioLang}
             onLanguageChange={setStudioLang}

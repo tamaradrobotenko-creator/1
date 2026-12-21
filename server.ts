@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { purchasePatch, staffProductJson } from './src/lib/productCostAccess.ts';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import net from 'node:net';
@@ -4432,12 +4433,12 @@ async function startServer() {
         .map((r) => String((r as Record<string, unknown>).our_sku || '').trim())
         .filter(Boolean);
 
-      res.json({
+      res.json(staffProductJson(authCheck.role, {
         ok: true,
         migrationRequired: !schemaCheck.ready,
         products: rows,
         existingSkus,
-      });
+      }));
     } catch (err) {
       console.error('[GET /api/admin/products/catalog]', err);
       res.status(500).json({ ok: false, error: 'Ошибка загрузки каталога товаров.' });
@@ -4666,7 +4667,7 @@ async function startServer() {
           ? Number(prod.version)
           : 1;
 
-      res.json({
+      res.json(staffProductJson(authCheck.role, {
         ok: true,
         migrationRequired: !schemaCheck.ready,
         product: prod,
@@ -4678,7 +4679,7 @@ async function startServer() {
         productVersion,
         arApprovalStatus: typeof prod.ar_approval_status === 'string' ? prod.ar_approval_status : null,
         baseUpdatedAt: typeof prod.updated_at === 'string' ? prod.updated_at : null,
-      });
+      }));
     } catch (err) {
       console.error('[GET /api/admin/products/:id/studio]', err);
       res.status(500).json({ ok: false, error: 'Ошибка загрузки данных товара.' });
@@ -4834,11 +4835,11 @@ async function startServer() {
         return tb.localeCompare(ta);
       });
 
-      res.json({
+      res.json(staffProductJson(authCheck.role, {
         ok: true,
         migrationRequired: false,
         drafts: combined,
-      });
+      }));
     } catch (err) {
       console.error('[GET /api/admin/products/drafts]', err);
       res.status(500).json({ ok: false, error: 'Ошибка загрузки черновиков.' });
@@ -4852,7 +4853,9 @@ async function startServer() {
         res.status(authCheck.status).json({ ok: false, error: authCheck.error });
         return;
       }
-      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const body = staffProductJson(authCheck.role,
+        req.body && typeof req.body === 'object' ? req.body : {}
+      ) as Record<string, unknown>;
 
       // 1. Strict explicit publicationStatus parsing (missing defaults to 'draft', NEVER auto-publishes)
       const parsedStatus = parseExplicitPublicationStatus(body);
@@ -5199,10 +5202,10 @@ async function startServer() {
       const parsedPurchasePrice = toFiniteNumOrNull(body.purchasePrice);
       const validPurchasePrice =
         parsedPurchasePrice !== null && parsedPurchasePrice > 0 ? parsedPurchasePrice : null;
-      const shouldUpdatePurchasePrice = !existingProductId || body.purchasePriceDirty === true;
+
 
       const privateJson: Record<string, unknown> = {
-        ...(shouldUpdatePurchasePrice ? { purchase_price: validPurchasePrice } : {}),
+        ...purchasePatch(authCheck.role, !existingProductId, body.purchasePriceDirty, validPurchasePrice),
         technical_ar_photo_url: sanitizeDurableHttpUrl(body.technicalArPhotoUrl),
         ar_approved_by: arStatusNormalized === 'approved' ? authCheck.email : null,
         ar_approval_checklist:
@@ -5324,7 +5327,7 @@ async function startServer() {
         protected_variant_ids?: string[];
       };
 
-      res.json({
+      res.json(staffProductJson(authCheck.role, {
         ok: true,
         productId: String(rpcPayload.product_id || existingProductId || ''),
         publicationStatus: rpcPayload.publication_status || publicationStatus,
@@ -5340,7 +5343,7 @@ async function startServer() {
           ? rpcPayload.archived_variant_ids
           : [],
         migrationRequired: false,
-      });
+      }));
     } catch (err) {
       console.error('[POST /api/admin/products/save]', err);
       res.status(500).json({ ok: false, error: 'Ошибка сохранения товара.' });

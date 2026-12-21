@@ -195,6 +195,9 @@ create policy "product_dictionaries_admin_delete"
   using (public.is_admin());
 
 -- 2. Ensure prerequisite optional columns exist safely on products & product_variants
+-- Nullable to keep client-side fallback calibrations for legacy SKUs.
+alter table public.products add column if not exists fit_offset_x numeric;
+alter table public.products add column if not exists fit_offset_y numeric;
 alter table public.products add column if not exists subgroup_slug text;
 alter table public.products add column if not exists subgroup_name_ua text;
 alter table public.products add column if not exists subgroup_name_ru text;

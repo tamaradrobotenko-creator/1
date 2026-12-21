@@ -128,6 +128,7 @@ import {
 import { SmartStudioArMaskEditor } from './SmartStudioArMaskEditor';
 
 export interface SmartProductStudioProps {
+  canManageCosts?: boolean;
   lang: AppLanguage;
   onLanguageChange?: (next: AppLanguage) => void;
   existingSkus?: string[];
@@ -185,6 +186,7 @@ async function uploadMediaBlob(sku: string, slot: string, blob: Blob): Promise<s
 }
 
 export const SmartProductStudio: React.FC<SmartProductStudioProps> = ({
+  canManageCosts = false,
   lang,
   onLanguageChange,
   existingSkus = [],
@@ -4539,7 +4541,7 @@ export const SmartProductStudio: React.FC<SmartProductStudioProps> = ({
                     className="w-full rounded-xl bg-black/40 border border-white/15 px-3 py-2 text-xs sm:text-sm outline-none focus:border-[#E5C158]"
                   />
                 </div>
-                <div>
+                {canManageCosts && <div>
                   <label className="text-xs text-amber-300/85 block mb-1">
                     {isUa ? 'Закупівельна ціна (опційно)' : 'Закупочная цена (опционально)'}
                   </label>
@@ -4554,7 +4556,7 @@ export const SmartProductStudio: React.FC<SmartProductStudioProps> = ({
                     placeholder={isUa ? 'Не вказано' : 'Не указана'}
                     className="w-full rounded-xl bg-black/40 border border-amber-500/30 px-3 py-2 text-xs sm:text-sm outline-none focus:border-amber-400"
                   />
-                </div>
+                </div>}
                 <button
                   type="button"
                   onClick={handleApplyBasePriceToAll}
@@ -4565,7 +4567,7 @@ export const SmartProductStudio: React.FC<SmartProductStudioProps> = ({
               </div>
 
               {/* Margin & markup readout — ONLY shown when both positive purchase cost and retail price exist */}
-              {marginStats && (
+              {canManageCosts && marginStats && (
                 <div className="flex flex-wrap items-center gap-3 rounded-xl border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2 text-xs">
                   <span className="text-amber-200/90">
                     {isUa ? 'Націнка:' : 'Наценка:'}{' '}
