@@ -1184,6 +1184,7 @@ export default function App() {
 
                       if (prod?.source === 'supabase' && variant?.variant_id) {
                         supabaseItems.push({
+                          ...(authState ? {cart_id: ci.id, cart_product_id: ci.productId, cart_size: ci.selectedSize} : {}),
                           variant_id: variant.variant_id,
                           qty: ci.quantity,
                           unit_price: Number(variant.retail_price),
@@ -1257,9 +1258,7 @@ export default function App() {
                         if (!authState) {
                           setGuestCart(current => current.filter(item => !effectiveCartItems.includes(item)));
                         } else {
-                          for (const ci of effectiveCartItems) {
-                            void removeCartItem(authState.uid, ci.id);
-                          }
+                          window.dispatchEvent(new Event('lovelook-cart-refresh'));
                         }
                         void refreshSupabaseCatalog();
                         return {

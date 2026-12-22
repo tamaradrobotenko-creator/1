@@ -505,8 +505,9 @@ export function subscribeUserCart(uid:string,onData:(items:CartDocItem[])=>void)
   }
   void refresh();
   window.addEventListener('focus',refresh);
+  window.addEventListener('lovelook-cart-refresh',refresh);
   shopEvents.addEventListener('cart',refresh);
-  return ()=>{seq++;window.removeEventListener('focus',refresh);shopEvents.removeEventListener('cart',refresh);};
+  return ()=>{seq++;window.removeEventListener('lovelook-cart-refresh',refresh);window.removeEventListener('focus',refresh);shopEvents.removeEventListener('cart',refresh);};
 }
 export function mergeGuestCartItems(uid:string,items:CartDocItem[]){
   return mutate(uid,s=>{

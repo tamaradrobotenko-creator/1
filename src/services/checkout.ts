@@ -9,6 +9,9 @@ import {
 import { generateGuestAccessCode } from '../utils/messengerLinks';
 
 export interface CartItemInput {
+  cart_id?: string;
+  cart_product_id?: string;
+  cart_size?: string;
   variant_id: string;
   qty: number;
   unit_price: number;
