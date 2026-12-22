@@ -1679,6 +1679,28 @@ async function startServer() {
   const port = Number(process.env.PORT || 3000);
 
   app.use(express.json({ limit: '25mb' }));
+  const lookupLimits=new Map<string,{until:number,count:number}>();
+  app.post('/api/shop/guest-lookup',async(req:Request,res:Response)=>{
+    res.set('Cache-Control','private, no-store');
+    const now=Date.now();
+    const ip=req.ip || 'unknown';
+    for(const [key,val] of lookupLimits) if(val.until<=now) lookupLimits.delete(key);
+    const limit=lookupLimits.get(ip) ?? {until:now+60000,count:0};
+    if(++limit.count>60 || lookupLimits.size>=10000) return res.sendStatus(429);
+    lookupLimits.set(ip,limit);
+    const {number,phone,code}=req.body??{};
+    const valid=(pattern:RegExp,x:unknown)=>typeof x==='string' && pattern.test(x);
+    if(!valid(/^[A-Z0-9]{6}$/,code) ||
+      !((valid(/^[0-9]{1,10}$/,number)&&phone==null)||(valid(/^[0-9]{10}$/,phone)&&number==null)))
+      return res.sendStatus(400);
+    try {
+      const db=getSupabaseAdminClient();
+      if(!db) return res.sendStatus(503);
+      const {data,error}=await db.rpc('ll_guest_lookup_v1',{p_number:number??null,p_phone:phone??null,p_code:code});
+      if(error) return res.sendStatus(503);
+      return res.json({order:data??null});
+    }catch{return res.sendStatus(503);}
+  });
   // Historical receipts only. Never call the checkout or inventory APIs here.
   app.post(['/api/shop/checkout','/api/shop/guest-checkout'], async (req: Request,res: Response) => {
     res.set('Cache-Control','private, no-store');

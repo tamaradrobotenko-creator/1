@@ -942,200 +942,38 @@ export async function fetchSupabaseOrders(): Promise<SupabaseOrderRecord[]> {
   return rows.map((row) => mapSupabaseOrderRow(row, localMeta, localMap));
 }
 
-function matchesGuestCode(order: SupabaseOrderRecord, inputCode: string): boolean {
-  const clean = inputCode.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
-  if (!clean) return false;
-
-  if (order.guestAccessCode && order.guestAccessCode.toUpperCase() === clean) {
-    return true;
-  }
-
-  // Fallback for legacy orders without a generated access code: accept last 4 phone digits
-  const phoneDigits = normalizePhoneDigits(order.customerPhone);
-  if (!order.guestAccessCode && phoneDigits.length >= 4) {
-    return phoneDigits.slice(-4) === clean.replace(/\D/g, '');
-  }
-
-  return false;
+async function guestLookup(selector:{number?:string;phone?:string},raw:string) {
+  const code=raw.trim().toUpperCase();
+  if(!/^[A-Z0-9]{6}$/.test(code))return null;
+  const local=loadLocalGuestOrders();
+  const matching=local.find(o=>o.guestAccessCode===code && (selector.number
+    ?o.orderNumber===selector.number:normalizePhoneDigits(o.customerPhone)===selector.phone));
+  try {
+    const response=await fetch('/api/shop/guest-lookup',{method:'POST',cache:'no-store',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({...selector,code})});
+    if(!response.ok)return matching??null;
+    const {order}=await response.json();
+    if(!order)return matching??null;
+    const mapped=mapSupabaseOrderRow(order,{},new Map(local.map(o=>[o.orderNumber.toLowerCase(),o])));
+    saveLocalGuestOrder(mapped);
+    return mapped;
+  }catch{return matching??null;}
 }
 
-/**
- * Looks up a single guest order via direct link (?order=<num>&code=<code>)
- * or order number + access code. Requires code match before returning details.
- */
-export async function lookupGuestOrderByLink(
-  rawOrderNumber: string,
-  rawAccessCode: string
-): Promise<SupabaseOrderRecord | null> {
-  const orderNumber = rawOrderNumber.trim().replace(/^#+/, '');
-  const accessCode = rawAccessCode.trim().toUpperCase();
-  if (!orderNumber || !accessCode) return null;
-
-  const localMeta = loadAdminOrderMetaMap();
-  const localOrders = loadLocalGuestOrders();
-  const localMap = new Map(
-    localOrders.map((r) => [r.orderNumber.toLowerCase(), r])
-  );
-
-  try {
-    const rows = await queryOrdersSafe((sel) =>
-      supabase
-        .from('orders')
-        .select(sel)
-        .eq('order_number', orderNumber)
-        .limit(5)
-    );
-
-    for (const row of rows) {
-      const mapped = mapSupabaseOrderRow(row, localMeta, localMap);
-      if (matchesGuestCode(mapped, accessCode)) {
-        saveLocalGuestOrder(mapped);
-        return mapped;
-      }
-    }
-  } catch {
-    // Fallback to local guest receipts when offline
-  }
-
-  const localMatch = localOrders.find(
-    (r) =>
-      r.orderNumber.replace(/^#+/, '').toLowerCase() === orderNumber.toLowerCase() &&
-      matchesGuestCode(r, accessCode)
-  );
-  return localMatch ?? null;
+export function lookupGuestOrderByLink(number:string,code:string){
+  return guestLookup({number:number.trim().replace(/^#+/,'')},code);
 }
 
-/**
- * Looks up a guest's full purchase history using phone number + verification proof
- * (either any order number belonging to that phone OR any 6-char access code).
- * Requiring both phone AND an order number/code prevents blind phone enumeration.
- */
-export async function lookupGuestOrdersByPhoneAndCode(
-  rawPhone: string,
-  rawOrderNumberOrCode: string
-): Promise<SupabaseOrderRecord[]> {
-  const targetPhone = normalizePhoneDigits(rawPhone);
-  const proof = rawOrderNumberOrCode.trim().replace(/^#+/, '').toUpperCase();
-  if (targetPhone.length < 10 || proof.length < 3) {
-    return [];
-  }
-
-  const localMeta = loadAdminOrderMetaMap();
-  const localOrders = loadLocalGuestOrders();
-  const localMap = new Map(
-    localOrders.map((r) => [r.orderNumber.toLowerCase(), r])
-  );
-
-  const candidatesByNumber = new Map<string, SupabaseOrderRecord>();
-
-  // 1. Add matching local orders first (works offline)
-  for (const ord of localOrders) {
-    if (normalizePhoneDigits(ord.customerPhone) === targetPhone) {
-      candidatesByNumber.set(ord.orderNumber.toLowerCase(), ord);
-    }
-  }
-
-  // 2. Query Supabase by last 7 phone digits (parameterized ILIKE) and filter exact 10-digit match
-  const phoneTail = targetPhone.slice(-7);
-  try {
-    const rows = await queryOrdersSafe((sel) =>
-      supabase
-        .from('orders')
-        .select(sel)
-        .ilike('customer_phone', `%${phoneTail}%`)
-        .order('created_at', { ascending: false })
-        .limit(80)
-    );
-
-    for (const row of rows) {
-      const mapped = mapSupabaseOrderRow(row, localMeta, localMap);
-      if (normalizePhoneDigits(mapped.customerPhone) === targetPhone) {
-        candidatesByNumber.set(mapped.orderNumber.toLowerCase(), mapped);
-      }
-    }
-  } catch {
-    // Keep local matches if offline
-  }
-
-  const allForPhone = Array.from(candidatesByNumber.values()).sort(
-    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-  );
-
-  // 3. Verify that the caller knows either an order number OR access code belonging to this phone
-  const verified = allForPhone.some((ord) => {
-    const normNum = ord.orderNumber.replace(/^#+/, '').toUpperCase();
-    return normNum === proof || matchesGuestCode(ord, proof);
-  });
-
-  if (!verified) {
-    return [];
-  }
-
-  for (const ord of allForPhone) {
-    saveLocalGuestOrder(ord);
-  }
-
-  return allForPhone;
+export async function lookupGuestOrdersByPhoneAndCode(phone:string,code:string){
+  const result=await guestLookup({phone:normalizePhoneDigits(phone)},code);
+  return result?[result]:[];
 }
 
-/**
- * Refreshes locally stored guest orders with latest statuses from Supabase.
- */
-export async function syncLocalGuestOrdersWithSupabase(): Promise<
-  SupabaseOrderRecord[]
-> {
-  const localOrders = loadLocalGuestOrders();
-  if (localOrders.length === 0) return [];
-
-  const orderNumbers = Array.from(
-    new Set(localOrders.map((o) => o.orderNumber).filter(Boolean))
-  ).slice(0, 30);
-
-  if (orderNumbers.length === 0) return localOrders;
-
-  const localMeta = loadAdminOrderMetaMap();
-  const localMap = new Map(
-    localOrders.map((r) => [r.orderNumber.toLowerCase(), r])
-  );
-
-  try {
-    const rows = await queryOrdersSafe((sel) =>
-      supabase
-        .from('orders')
-        .select(sel)
-        .in('order_number', orderNumbers)
-        .order('created_at', { ascending: false })
-    );
-
-    const merged = new Map<string, SupabaseOrderRecord>();
-    for (const loc of localOrders) {
-      merged.set(loc.orderNumber.toLowerCase(), loc);
-    }
-
-    for (const row of rows) {
-      const remote = mapSupabaseOrderRow(row, localMeta, localMap);
-      const localMatch = localMap.get(remote.orderNumber.toLowerCase());
-      // Only overwrite local order if phone or access code matches
-      if (
-        localMatch &&
-        (normalizePhoneDigits(localMatch.customerPhone) ===
-          normalizePhoneDigits(remote.customerPhone) ||
-          (localMatch.guestAccessCode &&
-            remote.guestAccessCode &&
-            localMatch.guestAccessCode.toUpperCase() ===
-              remote.guestAccessCode.toUpperCase()))
-      ) {
-        merged.set(remote.orderNumber.toLowerCase(), remote);
-        saveLocalGuestOrder(remote);
-      }
-    }
-
-    return Array.from(merged.values()).sort(
-      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-    );
-  } catch {
-    return localOrders;
+export async function syncLocalGuestOrdersWithSupabase(){
+  for(const o of loadLocalGuestOrders().slice(0,30)){
+    if(o.guestAccessCode) await lookupGuestOrderByLink(o.orderNumber,o.guestAccessCode);
   }
+  return loadLocalGuestOrders().sort((a,b)=>Date.parse(b.createdAt)-Date.parse(a.createdAt));
 }
 
 export function saveSupabaseOrderAdminMeta(

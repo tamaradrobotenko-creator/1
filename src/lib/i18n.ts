@@ -521,27 +521,25 @@ const DICTIONARY = {
     orderMessageCopied: 'Текст скопирован',
     guestOrdersTitle: 'Мои заказы и статус доставки',
     guestOrdersSubtitle:
-      'Отслеживайте заказы без регистрации — по телефону и номеру/коду или по прямой ссылке.',
+      'Отслеживайте заказы без регистрации — по телефону и коду или по прямой ссылке.',
     guestOrdersDeviceTitle: 'Ваши заказы на этом устройстве',
     guestOrdersSyncBtn: 'Обновить статусы',
     guestOrdersLookupTitle: 'Найти заказы с другого устройства',
     guestOrdersLookupTabPhone: 'По телефону и коду',
     guestOrdersLookupTabLink: 'По номеру / ссылке',
     guestOrdersPhonePlaceholder: 'Телефон (+380 67 123 45 67)',
-    guestOrdersProofPlaceholder: 'Номер заказа или 6-значный код (напр. K7M4XP)',
+    guestOrdersProofPlaceholder: 'Код заказа',
     guestOrdersLinkInputPlaceholder:
       'Вставьте ссылку заказа или введите номер заказа',
     guestOrdersCodeOnlyPlaceholder: 'Код отслеживания (напр. K7M4XP)',
     guestOrdersFindBtn: 'Показать заказы',
     guestOrdersSearching: 'Ищем заказы…',
-    guestOrdersPhoneHint:
-      'Введите номер телефона и любой ваш номер заказа (или код отслеживания), чтобы открыть всю историю покупок.',
+    guestOrdersPhoneHint: 'Введите телефон и код из подтверждения заказа.',
     guestOrdersLinkHint:
       'Вставьте прямую ссылку заказа или укажите номер заказа и код отслеживания с экрана подтверждения.',
     guestOrdersNotFound:
       'Заказы не найдены. Проверьте телефон, номер заказа и код отслеживания.',
-    guestOrdersUnlockedBanner:
-      'История покупок найдена по проверенному номеру телефона.',
+    guestOrdersUnlockedBanner: 'Заказ найден.',
     guestOrdersLinkBanner: 'Заказ открыт по прямой ссылке.',
     guestOrdersClearLookup: 'Скрыть результат поиска',
     guestOrdersGoogleToggle: 'Вход через Google',
@@ -841,27 +839,25 @@ const DICTIONARY = {
     orderMessageCopied: 'Текст скопійовано',
     guestOrdersTitle: 'Мої замовлення та статус доставки',
     guestOrdersSubtitle:
-      'Відстежуйте замовлення без реєстрації — за телефоном і номером/кодом або за прямим посиланням.',
+      'Відстежуйте замовлення без реєстрації — за телефоном і кодом або за прямим посиланням.',
     guestOrdersDeviceTitle: 'Ваші замовлення на цьому пристрої',
     guestOrdersSyncBtn: 'Оновити статуси',
     guestOrdersLookupTitle: 'Знайти замовлення з іншого пристрою',
     guestOrdersLookupTabPhone: 'За телефоном і кодом',
     guestOrdersLookupTabLink: 'За номером / посиланням',
     guestOrdersPhonePlaceholder: 'Телефон (+380 67 123 45 67)',
-    guestOrdersProofPlaceholder: 'Номер замовлення або 6-значний код (напр. K7M4XP)',
+    guestOrdersProofPlaceholder: 'Код замовлення',
     guestOrdersLinkInputPlaceholder:
       'Вставте посилання замовлення або введіть номер замовлення',
     guestOrdersCodeOnlyPlaceholder: 'Код відстеження (напр. K7M4XP)',
     guestOrdersFindBtn: 'Показати замовлення',
     guestOrdersSearching: 'Шукаємо замовлення…',
-    guestOrdersPhoneHint:
-      'Введіть номер телефону та будь-який ваш номер замовлення (або код відстеження), щоб відкрити всю історію покупок.',
+    guestOrdersPhoneHint: 'Введіть телефон і код із підтвердження замовлення.',
     guestOrdersLinkHint:
       'Вставте пряме посилання замовлення або вкажіть номер замовлення та код відстеження з екрана підтвердження.',
     guestOrdersNotFound:
       'Замовлення не знайдено. Перевірте телефон, номер замовлення та код відстеження.',
-    guestOrdersUnlockedBanner:
-      'Історію покупок знайдено за підтвердженим номером телефону.',
+    guestOrdersUnlockedBanner: 'Замовлення знайдено.',
     guestOrdersLinkBanner: 'Замовлення відкрито за прямим посиланням.',
     guestOrdersClearLookup: 'Сховати результат пошуку',
     guestOrdersGoogleToggle: 'Вхід через Google',
@@ -1168,20 +1164,18 @@ const DICTIONARY = {
     guestOrdersLookupTabPhone: 'Phone & code',
     guestOrdersLookupTabLink: 'Order # / link',
     guestOrdersPhonePlaceholder: 'Phone (+380 67 123 45 67)',
-    guestOrdersProofPlaceholder: 'Order # or 6-char tracking code (e.g. K7M4XP)',
+    guestOrdersProofPlaceholder: 'Tracking code',
     guestOrdersLinkInputPlaceholder:
       'Paste order link or enter order number',
     guestOrdersCodeOnlyPlaceholder: 'Tracking code (e.g. K7M4XP)',
     guestOrdersFindBtn: 'Find orders',
     guestOrdersSearching: 'Searching orders…',
-    guestOrdersPhoneHint:
-      'Enter your phone and any order number or tracking code to unlock your full order history.',
+    guestOrdersPhoneHint: 'Enter your phone and the code from your confirmation.',
     guestOrdersLinkHint:
       'Paste a direct order link or enter your order number and tracking code from checkout.',
     guestOrdersNotFound:
       'No matching orders found. Please check your phone, order number, and tracking code.',
-    guestOrdersUnlockedBanner:
-      'Order history unlocked for your verified phone number.',
+    guestOrdersUnlockedBanner: 'Order found.',
     guestOrdersLinkBanner: 'Order opened via direct tracking link.',
     guestOrdersClearLookup: 'Clear search',
     guestOrdersGoogleToggle: 'Sign in with Google',
