@@ -6,18 +6,7 @@ import {
   signOut,
   User,
 } from 'firebase/auth';
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDocFromServer, getDocsFromServer,
-  onSnapshot,
-  serverTimestamp,
-  setDoc,
-  Timestamp,
-  Unsubscribe,
-  writeBatch,
-} from 'firebase/firestore';
+type Unsubscribe = () => void;
 import {
   ArContractV2,
   AppLanguage,
@@ -38,7 +27,7 @@ import {
   StorefrontGroup,
   UserProfileDoc,
 } from '../types/jewelry';
-import { auth, db, googleProvider } from './firebase';
+import { auth, googleProvider } from './firebase';
 
 export const ADMIN_EMAIL = 'tamaradrobotenko@gmail.com';
 
@@ -101,7 +90,7 @@ export const DEFAULT_STOREFRONT_CONFIG: StorefrontConfig = {
 
 function toMillis(val: unknown): number {
   if (typeof val === 'number' && Number.isFinite(val)) return val;
-  if (val instanceof Timestamp) return val.toMillis();
+
   if (
     val &&
     typeof val === 'object' &&
@@ -241,158 +230,6 @@ function normalizeCategory(raw: unknown): ProductCategory {
   if (s.includes('CHAIN') || s.includes('NECK')) return 'CHAINS';
   if (s.includes('PEND')) return 'PENDANTS';
   return 'RINGS';
-}
-
-function normalizeMetal(raw: unknown): MetalType {
-  const s = String(raw ?? 'YELLOW_GOLD_585').toUpperCase();
-  if (
-    s === 'YELLOW_GOLD_585' ||
-    s === 'ROSE_GOLD_585' ||
-    s === 'WHITE_GOLD_750' ||
-    s === 'SILVER_925' ||
-    s === 'PLATINUM_950'
-  ) {
-    return s;
-  }
-  return 'YELLOW_GOLD_585';
-}
-
-function normalizeGemstone(raw: unknown): GemstoneType {
-  const s = String(raw ?? 'NONE').toUpperCase();
-  if (
-    s === 'DIAMOND' ||
-    s === 'EMERALD' ||
-    s === 'SAPPHIRE' ||
-    s === 'RUBY' ||
-    s === 'PEARL' ||
-    s === 'CITRINE' ||
-    s === 'NONE'
-  ) {
-    return s;
-  }
-  return 'NONE';
-}
-
-export function normalizeProductDoc(
-  id: string,
-  raw: Record<string, unknown>
-): CatalogProduct {
-  const category = normalizeCategory(raw.category);
-  const defaultMetal = normalizeMetal(raw.defaultMetal);
-  const rawAr = (raw.arContract ?? {}) as Partial<ArContractV2>;
-  const arContract = createDefaultArContract(category, rawAr);
-
-  const oldPriceVal =
-    raw.oldPriceUah !== undefined &&
-    raw.oldPriceUah !== null &&
-    Number(raw.oldPriceUah) > 0
-      ? Math.round(Number(raw.oldPriceUah))
-      : undefined;
-
-  const nameRu =
-    typeof raw.nameRu === 'string' && raw.nameRu.trim()
-      ? raw.nameRu.trim()
-      : typeof raw.name_ru === 'string' && raw.name_ru.trim()
-        ? raw.name_ru.trim()
-        : undefined;
-  const nameUa =
-    typeof raw.nameUa === 'string' && raw.nameUa.trim()
-      ? raw.nameUa.trim()
-      : typeof raw.name_ua === 'string' && raw.name_ua.trim()
-        ? raw.name_ua.trim()
-        : undefined;
-  const descriptionRu =
-    typeof raw.descriptionRu === 'string' && raw.descriptionRu.trim()
-      ? raw.descriptionRu.trim()
-      : typeof raw.description_ru === 'string' && raw.description_ru.trim()
-        ? raw.description_ru.trim()
-        : undefined;
-  const descriptionUa =
-    typeof raw.descriptionUa === 'string' && raw.descriptionUa.trim()
-      ? raw.descriptionUa.trim()
-      : typeof raw.description_ua === 'string' && raw.description_ua.trim()
-        ? raw.description_ua.trim()
-        : undefined;
-
-  return {
-    id,
-    name: String(raw.name ?? nameRu ?? nameUa ?? 'LoveLook'),
-    nameRu,
-    nameUa,
-    descriptionRu,
-    descriptionUa,
-    collection: String(raw.collection ?? ''),
-    category,
-    priceUah: Math.max(0, Math.round(Number(raw.priceUah ?? 0))),
-    oldPriceUah: oldPriceVal,
-    defaultMetal,
-    availableMetals: Array.isArray(raw.availableMetals)
-      ? raw.availableMetals.map(String)
-      : [defaultMetal],
-    gemstone: normalizeGemstone(raw.gemstone),
-    weightGrams: Number(raw.weightGrams ?? 0) || 0,
-    sizes: Array.isArray(raw.sizes) ? raw.sizes.map(String) : [],
-    lengthCm: Number(raw.lengthCm ?? 0) || 0,
-    widthMm: Number(raw.widthMm ?? 0) || 0,
-    heightMm: Number(raw.heightMm ?? 0) || 0,
-    description: String(raw.description ?? ''),
-    silhouette: String(raw.silhouette ?? ''),
-    newArrival: Boolean(raw.newArrival),
-    bestseller: Boolean(raw.bestseller),
-    published: raw.published !== false,
-    inStock: raw.inStock !== false,
-    stockCount: Math.max(0, Math.round(Number(raw.stockCount ?? 0))),
-    // Strict rule: photoUrl is ONLY for catalog card, NEVER replaced by layers.primary
-    photoUrl: typeof raw.photoUrl === 'string' ? raw.photoUrl.trim() : '',
-    rating: Number(raw.rating ?? 5) || 5,
-    reviewsCount: Math.max(0, Math.round(Number(raw.reviewsCount ?? 0))),
-    groupIds: Array.isArray(raw.groupIds) ? raw.groupIds.map(String) : [],
-    contractVersion: Number(raw.contractVersion ?? 2) || 2,
-    arContract,
-    updatedAt: raw.updatedAt ? toMillis(raw.updatedAt) : undefined,
-  };
-}
-
-function buildStrictProductPayload(
-  product: CatalogProduct
-): Record<string, unknown> {
-  const payload: Record<string, unknown> = {
-    name: product.name,
-    collection: product.collection,
-    category: product.category,
-    priceUah: Math.max(0, Math.round(product.priceUah)),
-    defaultMetal: product.defaultMetal,
-    availableMetals:
-      product.availableMetals.length > 0
-        ? product.availableMetals
-        : [product.defaultMetal],
-    gemstone: product.gemstone,
-    weightGrams: Number(product.weightGrams) || 0,
-    sizes: product.sizes,
-    lengthCm: Number(product.lengthCm) || 0,
-    widthMm: Number(product.widthMm) || 0,
-    heightMm: Number(product.heightMm) || 0,
-    description: product.description,
-    silhouette: product.silhouette,
-    newArrival: Boolean(product.newArrival),
-    bestseller: Boolean(product.bestseller),
-    published: Boolean(product.published),
-    inStock: Boolean(product.inStock),
-    stockCount: Math.max(0, Math.round(product.stockCount)),
-    photoUrl: product.photoUrl,
-    rating: Number(product.rating) || 5,
-    reviewsCount: Math.max(0, Math.round(product.reviewsCount)),
-    groupIds: product.groupIds,
-    contractVersion: 2,
-    arContract: createDefaultArContract(product.category, product.arContract),
-    updatedAt: serverTimestamp(),
-  };
-
-  if (product.oldPriceUah && product.oldPriceUah > 0) {
-    payload.oldPriceUah = Math.round(product.oldPriceUah);
-  }
-
-  return payload;
 }
 
 // ---------- Authentication (Popup + Redirect Fallback for Mobile / Telegram) ----------
@@ -592,132 +429,6 @@ export async function saveStorefrontConfigStrict(
   }
 }
 
-// ---------- catalog/{productId} (Requires Auth) ----------
-
-export function subscribeCatalog(
-  onData: (products: CatalogProduct[]) => void,
-  onError: (msg: string) => void
-): Unsubscribe {
-  return onSnapshot(
-    collection(db, 'catalog'),
-    (snap) => {
-      const items = snap.docs.map((d) =>
-        normalizeProductDoc(d.id, d.data() as Record<string, unknown>)
-      );
-      onData(items);
-    },
-    (err) => {
-      onError(err.message);
-    }
-  );
-}
-
-export async function upsertCatalogProductStrict(
-  product: CatalogProduct
-): Promise<{ ok: boolean; error?: string }> {
-  try {
-    await setDoc(
-      doc(db, 'catalog', product.id),
-      buildStrictProductPayload(product),
-      { merge: true }
-    );
-    return { ok: true };
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : 'Ошибка сохранения товара',
-    };
-  }
-}
-
-export async function deleteCatalogProduct(
-  productId: string
-): Promise<{ ok: boolean; error?: string }> {
-  try {
-    await deleteDoc(doc(db, 'catalog', productId));
-    return { ok: true };
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : 'Ошибка удаления товара',
-    };
-  }
-}
-
-/**
- * Imports JSON catalog into Firestore `catalog` collection.
- * Enforces strict rule #5:
- * For BRACELETS, CHAINS, PENDANTS, if item status is NEEDS_CHECK,
- * automatically disable WRIST_WRAP and pendulum physics.
- */
-export async function importCatalogFromJson(
-  jsonText: string
-): Promise<{ ok: boolean; count: number; error?: string }> {
-  try {
-    const parsed = JSON.parse(jsonText);
-    const list: Array<Record<string, unknown>> = Array.isArray(parsed)
-      ? parsed
-      : Array.isArray(parsed?.products)
-        ? parsed.products
-        : Array.isArray(parsed?.catalog)
-          ? parsed.catalog
-          : [];
-
-    if (list.length === 0) {
-      return { ok: false, count: 0, error: 'JSON не содержит массива товаров' };
-    }
-
-    const batch = writeBatch(db);
-    let count = 0;
-
-    for (let i = 0; i < list.length; i++) {
-      const raw = list[i];
-      const id = String(raw.id ?? `prod_${Date.now().toString(36)}_${i}`);
-      const product = normalizeProductDoc(id, raw);
-
-      const itemStatus = String(
-        raw.status ??
-          (raw.arContract as Record<string, unknown> | undefined)?.status ??
-          product.arContract.status ??
-          ''
-      ).toUpperCase();
-
-      if (
-        itemStatus === 'NEEDS_CHECK' &&
-        (product.category === 'BRACELETS' ||
-          product.category === 'CHAINS' ||
-          product.category === 'PENDANTS')
-      ) {
-        product.arContract.status = 'NEEDS_CHECK';
-        if (product.arContract.source.warpMode === 'wrist_wrap') {
-          product.arContract.source.warpMode = 'none';
-          product.arContract.source.needsWarp = false;
-        }
-        product.arContract.physics.enabled = false;
-        product.arContract.physics.mode = 'RIGID';
-      }
-
-      batch.set(
-        doc(db, 'catalog', product.id),
-        buildStrictProductPayload(product),
-        { merge: true }
-      );
-      count++;
-    }
-
-    await batch.commit();
-    return { ok: true, count };
-  } catch (err) {
-    return {
-      ok: false,
-      count: 0,
-      error: err instanceof Error ? err.message : 'Ошибка импорта JSON',
-    };
-  }
-}
-
-// ---------- users/{uid} (Strict Key Validation) ----------
-
 export function createDefaultUserProfile(user: User): UserProfileDoc {
   return {
     userId: user.uid,
@@ -734,65 +445,6 @@ export function createDefaultUserProfile(user: User): UserProfileDoc {
     city: '',
     branchOrAddress: '',
   };
-}
-
-async function legacyProfile(
-  user: User
-): Promise<UserProfileDoc> {
-  const ref = doc(db, 'users', user.uid);
-  const snap = await getDocFromServer(ref);
-  if (snap.exists()) {
-    const d = snap.data() as Record<string, unknown>;
-    return {
-      userId: user.uid,
-      email: String(d.email ?? user.email ?? ''),
-      displayName: String(d.displayName ?? user.displayName ?? ''),
-      language:
-        d.language === 'RU' || d.language === 'EN' ? d.language : 'UA',
-      tryOnEngineMode:
-        d.tryOnEngineMode === 'AI_PHOTOREAL' ? 'AI_PHOTOREAL' : 'OFFLINE_AR',
-      favoriteIds: Array.isArray(d.favoriteIds)
-        ? d.favoriteIds.map(String)
-        : [],
-      deliveryMethod:
-        d.deliveryMethod === 'SELF_PICKUP' ? 'SELF_PICKUP' : 'CARRIER',
-      carrier:
-        d.carrier === 'UKRPOSHTA' || d.carrier === 'MEEST'
-          ? d.carrier
-          : 'NOVA_POSHTA',
-      pickupLocation:
-        d.pickupLocation === 'ODESA_CENTER' ||
-        d.pickupLocation === 'LVIV_CENTER'
-          ? d.pickupLocation
-          : 'KYIV_CENTER',
-      fullName: String(d.fullName ?? user.displayName ?? ''),
-      phone: String(d.phone ?? ''),
-      city: String(d.city ?? ''),
-      branchOrAddress: String(d.branchOrAddress ?? ''),
-      createdAt: d.createdAt ? toMillis(d.createdAt) : undefined,
-      updatedAt: d.updatedAt ? toMillis(d.updatedAt) : undefined,
-    };
-  }
-
-  return createDefaultUserProfile(user);
-}
-
-async function legacyCart(uid:string) {
-    const snap=await getDocsFromServer(collection(db,'users',uid,'cart'));
-    const items: CartDocItem[] = snap.docs.map((d) => {
-      const data = d.data() as Record<string, unknown>;
-      return {
-        id: d.id,
-        userId: uid,
-        productId: String(data.productId ?? ''),
-        selectedMetal: normalizeMetal(data.selectedMetal),
-        selectedSize: String(data.selectedSize ?? ''),
-        quantity: Math.max(1, Math.round(Number(data.quantity ?? 1))),
-        createdAt: data.createdAt ? toMillis(data.createdAt) : undefined,
-        updatedAt: data.updatedAt ? toMillis(data.updatedAt) : undefined,
-      };
-    });
-    return items;
 }
 
 type CustomerState={revision:number;profile:UserProfileDoc;cart:CartDocItem[]};
@@ -816,7 +468,7 @@ async function requestState(uid:string, value?:CustomerState) {
 export async function ensureAndLoadUserProfile(user:User):Promise<UserProfileDoc>{
   let state=await requestState(user.uid);
   if (state===null) {
-    const [profile,cart]=await Promise.all([legacyProfile(user),legacyCart(user.uid)]);
+    const profile=createDefaultUserProfile(user); const cart:CartDocItem[]=[];
     state=await requestState(user.uid,{revision:0,profile,cart}) ?? await requestState(user.uid);
   }
   if (!state) throw Error('Profile unavailable');

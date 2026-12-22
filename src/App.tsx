@@ -34,9 +34,7 @@ import {
   checkIsAdmin,
   completeRedirectSignInIfPending,
   DEFAULT_STOREFRONT_CONFIG,
-  deleteCatalogProduct,
   ensureAndLoadUserProfile,
-  importCatalogFromJson,
   mergeGuestCartItems,
   removeCartItem,
   saveStorefrontConfigStrict,
@@ -49,7 +47,6 @@ import {
   updateOrderAdminMetaStrict,
   updateOrderStatusStrict,
   updateUserProfileStrict,
-  upsertCatalogProductStrict,
 } from './lib/firestoreService';
 import {
   formatProductCoating,
@@ -1255,7 +1252,7 @@ export default function App() {
                           set_discount_amount: 0,
                           items: supabaseItems,
                           item_snapshots: itemSnapshots,
-                        });
+                        }, authState?.uid);
 
                         if (!authState) {
                           setGuestCart(current => current.filter(item => !effectiveCartItems.includes(item)));
@@ -1313,9 +1310,6 @@ export default function App() {
                   }}
                   onUpdateOrderStatus={updateOrderStatusStrict}
                   onUpdateOrderMeta={updateOrderAdminMetaStrict}
-                  onSaveProduct={upsertCatalogProductStrict}
-                  onDeleteProduct={deleteCatalogProduct}
-                  onImportJson={importCatalogFromJson}
                   onSaveStorefrontConfig={saveStorefrontConfigStrict}
                   onOpenProductStudio={openSupabaseAdmin}
                 />

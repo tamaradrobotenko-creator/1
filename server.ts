@@ -1680,6 +1680,38 @@ async function startServer() {
 
   app.use(express.json({ limit: '25mb' }));
   // Historical receipts only. Never call the checkout or inventory APIs here.
+  app.post('/api/shop/checkout', async (req: Request,res: Response) => {
+    res.set('Cache-Control','private, no-store');
+    try {
+      const user=await verifyFirebaseIdTokenFromRequest(req);
+      if (!user) return res.sendStatus(401);
+      const {requestId,items,customer_name,customer_phone,delivery_type,delivery_address,
+        payment_method,preferred_messenger,messenger_contact,guest_access_code}=req.body ?? {};
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId) ||
+          !Array.isArray(items) || !items.length || items.length>100 ||
+          items.some(i=>!Number.isInteger(i?.qty)||i.qty<1||i.qty>999||!Number.isFinite(i.unit_price)) ||
+          !['pickup','ukrposhta','nova_poshta'].includes(delivery_type) ||
+          !['FULL_PREPAY','COD_PREPAY','PICKUP_PAY'].includes(payment_method) ||
+          !['TELEGRAM','VIBER'].includes(preferred_messenger) ||
+          typeof guest_access_code!=='string'||!/^[A-Z0-9]{6}$/.test(guest_access_code) ||
+          ![customer_name,customer_phone].every(v=>typeof v==='string'&&v.trim()&&v.length<256))
+        return res.sendStatus(400);
+      const clean=(v:unknown)=>String(v??'').replace(/[\[\]|]/g,' ').trim().slice(0,1000);
+      const contact=clean(messenger_contact);
+      const address=clean(delivery_address);
+      const encoded=[address,'[PAY:'+payment_method+']','[PSTAT:UNPAID]','[MSG:'+preferred_messenger+']',
+        contact?'[MCON:'+contact+']':'','[TOK:'+guest_access_code+']'].filter(Boolean).join(' | ');
+      const db=getSupabaseAdminClient();
+      if(!db) return res.sendStatus(503);
+      const {data,error}=await db.rpc('ll_checkout_v1',{p_uid:user.uid,p_request:requestId,p_items:items,
+        p_data:{fullName:customer_name,phone:customer_phone,customerEmail:user.email,deliveryType:delivery_type,
+          deliveryMethod:delivery_type==='pickup'?'SELF_PICKUP':'CARRIER',branchOrAddress:address,
+          carrier:delivery_type==='ukrposhta'?'UKRPOSHTA':'NOVA_POSHTA',paymentMethod:payment_method,
+          preferredMessenger:preferred_messenger,messengerContact:contact,guestAccessCode:guest_access_code,encoded}});
+      if(error) return res.sendStatus(409);
+      return res.json(data);
+    } catch {return res.sendStatus(503);}
+  });
   app.all('/api/shop/history', async (req: Request, res: Response) => {
     res.set('Cache-Control', 'private, no-store');
     try {

@@ -1,3 +1,4 @@
+import { auth } from '../lib/firebase';
 import { supabase } from '../lib/supabase';
 import {
   ContactMessenger,
@@ -728,11 +729,12 @@ export async function upsertSupabaseCustomerCard(params: {
   }
 }
 
-export async function submitOrderWithReserve(payload: OrderPayload): Promise<{
+let retryCheckout: {key:string;requestId:string;code:string}|undefined;
+export async function submitOrderWithReserve(payload: OrderPayload, ownerUid?:string): Promise<{
   id: string;
   order_number: string;
   guest_access_code: string;
-  record: SupabaseOrderRecord;
+  record?: SupabaseOrderRecord;
 }> {
   const accessCode = (
     payload.guest_access_code || generateGuestAccessCode()
@@ -746,6 +748,26 @@ export async function submitOrderWithReserve(payload: OrderPayload): Promise<{
     (payload.delivery_type === 'pickup' ? 'PICKUP_PAY' : 'FULL_PREPAY');
   const paymentStatus: PaymentStatus = payload.payment_status ?? 'UNPAID';
   const messengerContact = (payload.messenger_contact || '').trim();
+
+  if (ownerUid) {
+    const current=auth.currentUser;
+    if (current?.uid!==ownerUid) throw Error('Повторіть вхід / Повторите вход');
+    const key=JSON.stringify([ownerUid,{...payload,guest_access_code:undefined}]);
+    if (retryCheckout?.key!==key) retryCheckout={key,requestId:crypto.randomUUID(),code:accessCode};
+    const attempt=retryCheckout;
+    const token=await current.getIdToken();
+    const response=await fetch('/api/shop/checkout',{
+      method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+      body:JSON.stringify({...payload,requestId:attempt.requestId,guest_access_code:attempt.code,
+        payment_method:paymentMethod,preferred_messenger:preferredMessenger})
+    });
+    if(!response.ok) throw Error('Перевірте замовлення та наявність товарів / Проверьте заказы и наличие товаров');
+    const result=await response.json();
+    if(result.id!==attempt.requestId || !result.order_number) throw Error('Invalid receipt');
+    retryCheckout=undefined;
+    window.dispatchEvent(new Event('lovelook-history'));
+    return {id:result.id,order_number:String(result.order_number),guest_access_code:attempt.code};
+  }
 
   // 0. Проверяем реальные остатки в public.product_variants до списания (для точной диагностики)
   if (payload.items.length > 0) {
