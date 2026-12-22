@@ -3,7 +3,6 @@ import { onAuthStateChanged } from 'firebase/auth';
 import {
   Box,
   Heart,
-  LogIn,
   ReceiptText,
   ShoppingBag,
   Store,
@@ -39,12 +38,10 @@ import {
   ensureAndLoadUserProfile,
   importCatalogFromJson,
   mergeGuestCartItems,
-  placeOrderStrict,
   removeCartItem,
   saveStorefrontConfigStrict,
   signInWithGoogleSmart,
   signOutGoogle,
-  subscribeCatalog,
   subscribeOrders,
   subscribeStorefrontConfig,
   subscribeUserCart,
@@ -155,10 +152,6 @@ export default function App() {
   const [storefrontConfig, setStorefrontConfig] = useState<StorefrontConfig>(
     DEFAULT_STOREFRONT_CONFIG
   );
-  const [firestoreProducts, setFirestoreProducts] = useState<CatalogProduct[]>(
-    []
-  );
-  const [catalogError, setCatalogError] = useState<string | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfileDoc | null>(null);
   const [cartItems, setCartItems] = useState<CartDocItem[]>([]);
   const [orders, setOrders] = useState<OrderDoc[]>([]);
@@ -177,13 +170,13 @@ export default function App() {
   const products = useMemo(() => {
     const seenIds = new Set<string>();
     const merged: CatalogProduct[] = [];
-    for (const p of [...supabaseProducts, ...firestoreProducts]) {
+    for (const p of supabaseProducts) {
       if (seenIds.has(p.id)) continue;
       seenIds.add(p.id);
       merged.push(p);
     }
     return merged;
-  }, [supabaseProducts, firestoreProducts]);
+  }, [supabaseProducts]);
 
   const [guestFavorites, setGuestFavorites] = useState<string[]>(() =>
     loadGuestFavorites()
@@ -428,24 +421,6 @@ export default function App() {
     return () => unsub();
   }, []);
 
-  // 3. Subscribe to optional legacy Firestore `catalog` collection.
-  // Re-subscribes when auth settles so permission errors from guest boot clear after sign-in.
-  useEffect(() => {
-    setCatalogError(null);
-    const unsubCatalog = subscribeCatalog(
-      (list) => {
-        setFirestoreProducts(list);
-        setCatalogError(null);
-      },
-      (msg) => {
-        setFirestoreProducts([]);
-        // Keep permission errors silent in UI when Supabase already serves the primary catalog
-        setCatalogError(msg);
-      }
-    );
-    return () => unsubCatalog();
-  }, [authState?.uid]);
-
   // 4. Subscribe to user-scoped cart and orders when signed in
   useEffect(() => {
     if (!authState) return;
@@ -522,7 +497,13 @@ export default function App() {
     return map;
   }, [products]);
 
-  const effectiveCartItems = authState ? cartItems : guestCart;
+  // Ignore retired catalog entries without deleting stored cart history.
+  const effectiveCartItems = useMemo(
+    () => (authState ? cartItems : guestCart).filter(
+      item => productsById.get(item.productId)?.published
+    ),
+    [authState, cartItems, guestCart, productsById]
+  );
   const favoriteIds = authState
     ? (userProfile?.favoriteIds ?? [])
     : guestFavorites;
@@ -977,27 +958,6 @@ export default function App() {
             />
           ) : (
             <>
-              {!isMobileFullBleedAr &&
-                catalogError &&
-                !authState &&
-                !supabaseLoading &&
-                products.length === 0 && (
-                  <div className="mb-4 rounded-[22px] bg-[#FFFFFF] dark:bg-[#121217] border border-[#D8B979]/60 dark:border-[#D8B979]/45 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <p className="text-xs sm:text-sm text-[#7A5915] dark:text-[#F5DFB0] leading-relaxed">
-                      {t(lang, 'catalogPublicRuleNotice')}
-                    </p>
-                    <button
-                      type="button"
-                      disabled={authBusy}
-                      onClick={() => void handleGoogleSignIn()}
-                      className="inline-flex items-center justify-center gap-2 min-h-[40px] px-5 rounded-full bg-[#E5C57B] text-[#14120E] text-xs font-semibold shrink-0 hover:bg-[#EED28E] disabled:opacity-50 transition-colors"
-                    >
-                      <LogIn className="w-3.5 h-3.5" />
-                      <span>{t(lang, 'signInGoogle')}</span>
-                    </button>
-                  </div>
-                )}
-
               {activeTab === 'CATALOG' && (
                 <CatalogScreen
                   lang={lang}
@@ -1170,7 +1130,6 @@ export default function App() {
                   onRemoveItem={handleRemoveCartItem}
                   onPlaceOrder={async (form) => {
                     const supabaseItems: CartItemInput[] = [];
-                    const nonSupabaseCartItems: CartDocItem[] = [];
                     const itemSnapshots: OrderItemSnapshotInput[] = [];
                     const guestAccessCode = generateGuestAccessCode();
 
@@ -1225,7 +1184,12 @@ export default function App() {
                           unit_price: Number(variant.retail_price),
                         });
                       } else {
-                        nonSupabaseCartItems.push(ci);
+                        return {
+                          ok: false,
+                          error: lang === 'UA'
+                            ? 'Варіант товару недоступний. Оновіть кошик.'
+                            : 'Вариант товара недоступен. Обновите корзину.',
+                        };
                       }
                     }
 
@@ -1268,7 +1232,7 @@ export default function App() {
                     }
 
                     // 1. Гостевой чекаут по умолчанию: сохраняем заказ + мессенджер + карточку клиента в Supabase
-                    if (supabaseItems.length > 0 || !authState) {
+                    if (supabaseItems.length > 0) {
                       try {
                         const created = await submitOrderWithReserve({
                           customer_name: form.fullName,
@@ -1285,26 +1249,19 @@ export default function App() {
                           item_snapshots: itemSnapshots,
                         });
 
-                        // Если гость или все товары из Supabase — очищаем корзину и завершаем без авторизации
-                        if (!authState || nonSupabaseCartItems.length === 0) {
-                          if (!authState) {
-                            setGuestCart([]);
-                          } else {
-                            for (const ci of effectiveCartItems) {
-                              void removeCartItem(authState.uid, ci.id);
-                            }
+                        if (!authState) {
+                          setGuestCart(current => current.filter(item => !effectiveCartItems.includes(item)));
+                        } else {
+                          for (const ci of effectiveCartItems) {
+                            void removeCartItem(authState.uid, ci.id);
                           }
-                          if (supabaseItems.length > 0) {
-                            void refreshSupabaseCatalog();
-                          }
-                          return {
-                            ok: true,
-                            orderNumber: created.order_number,
-                            accessCode: created.guest_access_code,
-                          };
                         }
-
                         void refreshSupabaseCatalog();
+                        return {
+                          ok: true,
+                          orderNumber: created.order_number,
+                          accessCode: created.guest_access_code,
+                        };
                       } catch (err: unknown) {
                         console.error(
                           '[LoveLook Checkout] onPlaceOrder failed:',
@@ -1314,26 +1271,6 @@ export default function App() {
                         void refreshSupabaseCatalog();
                         return { ok: false, error: message };
                       }
-                    }
-
-                    // 2. Если пользователь авторизован в Google и в корзине есть Firestore-товары
-                    if (authState && nonSupabaseCartItems.length > 0) {
-                      const firestoreRes = await placeOrderStrict({
-                        uid: authState.uid,
-                        customerEmail: authState.email,
-                        cartItems: nonSupabaseCartItems,
-                        productsById,
-                        guestAccessCode,
-                        ...form,
-                        branchOrAddress:
-                          form.deliveryMethod === 'SELF_PICKUP'
-                            ? form.pickupPointLabel || form.branchOrAddress
-                            : form.branchOrAddress,
-                      });
-                      return {
-                        ...firestoreRes,
-                        accessCode: guestAccessCode,
-                      };
                     }
 
                     return {
