@@ -4331,6 +4331,21 @@ async function startServer() {
 
   // Staff-only authoritative catalog list (replaces direct browser SELECT * on products/product_variants,
   // preserving full compatibility with V9 column-level privacy grants on purchase_price/supplier_*)
+  app.get('/api/admin/orders', async (req: Request, res: Response) => {
+    res.set('Cache-Control', 'private, no-store');
+    try {
+      const access = await verifyStaffCaller(req, true);
+      if (!access.ok) return void res.status(access.status).end();
+      const admin = resolveSupabaseAdminClient();
+      if (!admin.ok) return void res.status(503).end();
+      const result = await admin.client.rpc('ll_admin_orders_v1');
+      if (result.error || !Array.isArray(result.data)) return void res.status(502).end();
+      res.json(result.data);
+    } catch {
+      res.status(502).end();
+    }
+  });
+
   app.get('/api/admin/products/catalog', async (req: Request, res: Response) => {
     try {
       const authCheck = await verifyStaffCaller(req, false);
