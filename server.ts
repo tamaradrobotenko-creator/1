@@ -4533,6 +4533,35 @@ async function startServer() {
   });
 
   // Authoritative staff-only product + inventory + private cost + pending revision fetch
+  app.get('/api/admin/products/:id/telegram-photo', async (req: Request, res: Response) => {
+    res.set('Cache-Control', 'private, no-store');
+    res.set('X-Content-Type-Options', 'nosniff');
+    try {
+      const access = await verifyStaffCaller(req, false);
+      if (!access.ok) return void res.status(access.status).end();
+      const id = String(req.params.id);
+      if (!UUID_RE.test(id)) return void res.status(400).end();
+      const admin = resolveSupabaseAdminClient();
+      if (!admin.ok) return void res.status(503).end();
+      const link = await admin.client.from('ll_telegram_imports')
+        .select('photo, products!inner(publication_status)')
+        .eq('product_id', id).eq('products.publication_status', 'draft').maybeSingle();
+      if (link.error) return void res.status(502).end();
+      if (!link.data) return void res.status(204).end();
+      const key = link.data.photo;
+      if (typeof key !== 'string' || !/^[a-f0-9]{64}\/photos\/[a-f0-9]{64}\.jpg$/.test(key)) {
+        return void res.status(404).end();
+      }
+      const photo = await admin.client.storage.from('lovelook-tg-drafts-v1').download(key);
+      if (photo.error || photo.data.type !== 'image/jpeg' || photo.data.size > 10485760) {
+        return void res.status(502).end();
+      }
+      res.type('image/jpeg').send(Buffer.from(await photo.data.arrayBuffer()));
+    } catch {
+      res.status(502).end();
+    }
+  });
+
   app.get('/api/admin/products/:id/studio', async (req: Request, res: Response) => {
     try {
       const authCheck = await verifyStaffCaller(req, false);
