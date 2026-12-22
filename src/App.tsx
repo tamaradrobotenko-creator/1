@@ -522,7 +522,13 @@ export default function App() {
     return map;
   }, [products]);
 
-  const effectiveCartItems = authState ? cartItems : guestCart;
+  // Use the same visible items for the badge, checkout summary and order writes.
+  const effectiveCartItems = useMemo(
+    () => (authState ? cartItems : guestCart).filter(
+      item => productsById.get(item.productId)?.published === true
+    ),
+    [authState, cartItems, guestCart, productsById]
+  );
   const favoriteIds = authState
     ? (userProfile?.favoriteIds ?? [])
     : guestFavorites;
@@ -1183,12 +1189,10 @@ export default function App() {
 
                       if (
                         prod?.source === 'supabase' &&
-                        prod.variants &&
-                        prod.variants.length > 0 &&
-                        !variant
+                        !variant?.variant_id
                       ) {
                         const prodTitle = formatProductName(prod, lang);
-                        const availSizes = prod.variants
+                        const availSizes = (prod.variants ?? [])
                           .map((v) => v.variant_size)
                           .filter(Boolean)
                           .join(', ');
@@ -1227,6 +1231,13 @@ export default function App() {
                       } else {
                         nonSupabaseCartItems.push(ci);
                       }
+                    }
+
+                    // Never commit half of a mixed cart and then report failure on the other store.
+                    if (supabaseItems.length && nonSupabaseCartItems.length) {
+                      return { ok: false, error: lang === 'UA'
+                        ? 'Товари з різних каталогів потрібно оформити окремо. Замовлення не створено.'
+                        : 'Товары из разных каталогов нужно оформить отдельно. Заказ не создан.' };
                     }
 
                     const deliveryType: 'pickup' | 'nova_poshta' | 'ukrposhta' =
@@ -1268,7 +1279,7 @@ export default function App() {
                     }
 
                     // 1. Гостевой чекаут по умолчанию: сохраняем заказ + мессенджер + карточку клиента в Supabase
-                    if (supabaseItems.length > 0 || !authState) {
+                    if (supabaseItems.length > 0 || (!authState && nonSupabaseCartItems.length > 0)) {
                       try {
                         const created = await submitOrderWithReserve({
                           customer_name: form.fullName,
@@ -1285,26 +1296,25 @@ export default function App() {
                           item_snapshots: itemSnapshots,
                         });
 
-                        // Если гость или все товары из Supabase — очищаем корзину и завершаем без авторизации
-                        if (!authState || nonSupabaseCartItems.length === 0) {
-                          if (!authState) {
-                            setGuestCart([]);
-                          } else {
-                            for (const ci of effectiveCartItems) {
-                              void removeCartItem(authState.uid, ci.id);
-                            }
+                        // A committed order stays successful even if cart cleanup fails.
+                        const purchased = new Set(effectiveCartItems.map(item => item.id));
+                        const remaining = (items: CartDocItem[]) => items.filter(item => !purchased.has(item.id));
+                        if (!authState) {
+                          setGuestCart(remaining);
+                        } else {
+                          setCartItems(remaining);
+                          for (const ci of effectiveCartItems) {
+                            void removeCartItem(authState.uid, ci.id).catch(() =>
+                              console.warn('[LoveLook] Cart cleanup pending')
+                            );
                           }
-                          if (supabaseItems.length > 0) {
-                            void refreshSupabaseCatalog();
-                          }
-                          return {
-                            ok: true,
-                            orderNumber: created.order_number,
-                            accessCode: created.guest_access_code,
-                          };
                         }
-
-                        void refreshSupabaseCatalog();
+                        if (supabaseItems.length) void refreshSupabaseCatalog();
+                        return {
+                          ok: true,
+                          orderNumber: created.order_number,
+                          accessCode: created.guest_access_code,
+                        };
                       } catch (err: unknown) {
                         console.error(
                           '[LoveLook Checkout] onPlaceOrder failed:',
