@@ -27,6 +27,7 @@ export function savePanelSessionToken(
   try {
     const payload: StoredPanelSession = { uid, token, expiresAt };
     sessionStorage.setItem(PANEL_SESSION_STORAGE_KEY, JSON.stringify(payload));
+    window.dispatchEvent(new Event('lovelook-history'));
   } catch {
     // ignore storage quota errors
   }

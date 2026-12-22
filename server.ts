@@ -1679,6 +1679,55 @@ async function startServer() {
   const port = Number(process.env.PORT || 3000);
 
   app.use(express.json({ limit: '25mb' }));
+  // Historical receipts only. Never call the checkout or inventory APIs here.
+  app.all('/api/shop/history', async (req: Request, res: Response) => {
+    res.set('Cache-Control', 'private, no-store');
+    try {
+      const user = await verifyFirebaseIdTokenFromRequest(req);
+      if (!user) return res.sendStatus(401);
+      const staff = req.headers['x-panel-session'] ? await verifyStaffCaller(req, true) : null;
+      const admin = staff?.ok === true && staff.uid === user.uid;
+      const db = getSupabaseAdminClient();
+      if (!db) return res.sendStatus(503);
+      const history = () => db.from('ll_order_history');
+      if (req.method === 'GET') {
+        const query = history().select('id,snapshot');
+        const result = await (admin ? query : query.eq('owner_uid', user.uid));
+        if (result.error) return res.sendStatus(503);
+        return res.json({orders: result.data});
+      }
+      if (req.method !== 'PATCH') return res.sendStatus(405);
+      const {id, status, paymentStatus, isNonPickup} = req.body ?? {};
+      if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/i.test(id)) return res.sendStatus(400);
+      if (!admin && (status !== 'CANCELLED' || paymentStatus !== undefined || isNonPickup !== undefined))
+        return res.sendStatus(403);
+      const changes: Record<string,unknown> = {};
+      if (status !== undefined) {
+        if (!['NEW','CONFIRMED','SHIPPED','DELIVERED','CANCELLED'].includes(status)) return res.sendStatus(400);
+        changes.status = status;
+      }
+      if (paymentStatus !== undefined) {
+        if (!['UNPAID','PREPAID_PARTIAL','PAID'].includes(paymentStatus)) return res.sendStatus(400);
+        changes.paymentStatus = paymentStatus;
+      }
+      if (typeof isNonPickup === 'boolean') changes.isNonPickup = isNonPickup;
+      if (!Object.keys(changes).length) return res.sendStatus(400);
+      const read = history().select('revision,snapshot').eq('id',id);
+      if (!admin) read.eq('owner_uid',user.uid);
+      const {data: row,error} = await read.maybeSingle();
+      if (error) return res.sendStatus(503);
+      if (!row) return res.sendStatus(404);
+      if (!admin && row.snapshot.status !== 'NEW') return res.sendStatus(409);
+      const write = history().update({
+        snapshot: {...row.snapshot,...changes,updatedAt:Date.now()}, revision:row.revision+1,
+      }).eq('id',id).eq('revision',row.revision);
+      if (!admin) write.eq('owner_uid',user.uid);
+      const saved = await write.select('id').maybeSingle();
+      if (saved.error) return res.sendStatus(503);
+      if (!saved.data) return res.sendStatus(409);
+      return res.json({ok:true});
+    } catch { return res.sendStatus(503); }
+  });
   // Supabase state is server-only. Never accept a caller-supplied owner.
   app.all('/api/customer/state', async (req: Request, res: Response) => {
     res.set('Cache-Control', 'private, no-store');

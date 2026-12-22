@@ -11,16 +11,11 @@ import {
   deleteDoc,
   doc,
   getDocFromServer, getDocsFromServer,
-  getDoc,
-  getDocs,
   onSnapshot,
-  query,
-  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
   Unsubscribe,
-  where,
   writeBatch,
 } from 'firebase/firestore';
 import {
@@ -494,12 +489,8 @@ export async function checkIsAdmin(user: User): Promise<boolean> {
   ) {
     return true;
   }
-  try {
-    const snap = await getDoc(doc(db, 'admins', user.uid));
-    return snap.exists();
-  } catch {
-    return false;
-  }
+  // Other staff roles are resolved by /api/auth/role in resolveUserRole.
+  return false;
 }
 
 // ---------- storefrontConfig/main (Readable Without Auth) ----------
@@ -958,175 +949,56 @@ function normalizeOrderDoc(id: string, d: Record<string, unknown>): OrderDoc {
 }
 
 export function subscribeOrders(
-  uid: string,
-  isAdmin: boolean,
-  onData: (orders: OrderDoc[]) => void
+  uid: string, _isAdmin: boolean, onData: (orders: OrderDoc[]) => void
 ): Unsubscribe {
-  const q = isAdmin
-    ? query(collection(db, 'orders'))
-    : query(collection(db, 'orders'), where('userId', '==', uid));
-
-  return onSnapshot(q, (snap) => {
-    const list = snap.docs
-      .map((d) => normalizeOrderDoc(d.id, d.data() as Record<string, unknown>))
-      .sort((a, b) => b.createdAt - a.createdAt);
-    onData(list);
-  });
+  let generation = 0;
+  async function refresh() {
+    const current = ++generation;
+    if (auth.currentUser?.uid !== uid) return;
+    try {
+      const headers = await buildStaffAuthHeaders();
+      if (auth.currentUser?.uid !== uid) return;
+      const response = await fetch('/api/shop/history', {headers,cache:'no-store'});
+      if (!response.ok) throw Error('History unavailable');
+      const {orders} = await response.json() as {
+        orders: Array<{id:string; snapshot:Record<string,unknown>}>;
+      };
+      if (generation !== current || auth.currentUser?.uid !== uid) return;
+      onData(orders.map(row=>normalizeOrderDoc(row.id,row.snapshot))
+        .sort((a,b)=>b.createdAt-a.createdAt));
+    } catch {
+      if (generation===current) onData([]);
+      console.warn('Order history unavailable');
+    }
+  }
+  void refresh();
+  window.addEventListener('focus',refresh);
+  window.addEventListener('lovelook-history',refresh);
+  return () => {
+    generation++;
+    window.removeEventListener('focus',refresh);
+    window.removeEventListener('lovelook-history',refresh);
+  };
 }
 
-export async function placeOrderStrict(params: {
-  uid: string;
-  customerEmail: string;
-  cartItems: CartDocItem[];
-  productsById: Map<string, CatalogProduct>;
-  deliveryMethod: DeliveryMethod;
-  carrier: CarrierType;
-  pickupLocation: PickupLocation;
-  paymentMethod: PaymentMethod;
-  preferredMessenger?: 'TELEGRAM' | 'VIBER';
-  messengerContact?: string;
-  guestAccessCode?: string;
-  termsAccepted: boolean;
-  fullName: string;
-  phone: string;
-  city: string;
-  branchOrAddress: string;
-  comment: string;
-}): Promise<{ ok: boolean; orderNumber?: string; accessCode?: string; error?: string }> {
+async function updateHistory(id:string, changes:Record<string,unknown>) {
   try {
-    const orderId = `ord_${Date.now().toString(36)}_${Math.random()
-      .toString(36)
-      .slice(2, 6)}`;
-    const orderNumber = `AUR-${Date.now().toString().slice(-6)}`;
-
-    let totalUah = 0;
-    let itemsCount = 0;
-    const itemStrings: string[] = [];
-
-    for (const ci of params.cartItems) {
-      const prod = params.productsById.get(ci.productId);
-      if (!prod) continue;
-      totalUah += prod.priceUah * ci.quantity;
-      itemsCount += ci.quantity;
-      const sizePart = ci.selectedSize ? ` (${ci.selectedSize})` : '';
-      itemStrings.push(
-        `${prod.name}${sizePart} × ${ci.quantity} — ${prod.priceUah * ci.quantity} грн`
-      );
-    }
-
-    await setDoc(doc(db, 'orders', orderId), {
-      userId: params.uid,
-      customerEmail: params.customerEmail,
-      orderNumber,
-      status: 'NEW',
-      totalUah: Math.round(totalUah),
-      itemsCount,
-      items: itemStrings,
-      deliveryMethod: params.deliveryMethod,
-      carrier: params.carrier,
-      pickupLocation: params.pickupLocation,
-      paymentMethod: params.paymentMethod,
-      paymentStatus: 'UNPAID',
-      preferredMessenger: params.preferredMessenger ?? 'TELEGRAM',
-      messengerContact: params.messengerContact ?? '',
-      guestAccessCode: params.guestAccessCode ?? '',
-      isNonPickup: false,
-      termsAccepted: params.termsAccepted,
-      fullName: params.fullName,
-      phone: params.phone,
-      city: params.city,
-      branchOrAddress: params.branchOrAddress,
-      comment: params.comment,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+    const response = await fetch('/api/shop/history',{
+      method:'PATCH',headers:await buildStaffAuthHeaders(),
+      body:JSON.stringify({...changes,id}),
     });
-
-    // Attempt to decrement stockCount on catalog products
-    for (const ci of params.cartItems) {
-      const prodRef = doc(db, 'catalog', ci.productId);
-      try {
-        await runTransaction(db, async (tx) => {
-          const snap = await tx.get(prodRef);
-          if (!snap.exists()) return;
-          const current = Number(snap.data().stockCount ?? 0);
-          const nextStock = Math.max(0, current - ci.quantity);
-          tx.update(prodRef, {
-            stockCount: nextStock,
-            inStock: nextStock > 0,
-            updatedAt: serverTimestamp(),
-          });
-        });
-      } catch {
-        // Some Firestore rule configs restrict stockCount updates to admins only
-      }
-    }
-
-    // Clear user's cart
-    const cartSnap = await getDocs(collection(db, 'users', params.uid, 'cart'));
-    const clearBatch = writeBatch(db);
-    cartSnap.docs.forEach((d) => clearBatch.delete(d.ref));
-    await clearBatch.commit();
-
-    return { ok: true, orderNumber };
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : 'Ошибка оформления заказа',
-    };
+    if (!response.ok || !(await response.json()).ok) throw Error();
+    window.dispatchEvent(new Event('lovelook-history'));
+    return {ok:true};
+  } catch {
+    return {ok:false,error:'Не вдалося оновити замовлення / Не удалось обновить заказ'};
   }
 }
-
-export async function updateOrderStatusStrict(
-  orderId: string,
-  status: OrderStatus
-): Promise<{ ok: boolean; error?: string }> {
-  try {
-    await setDoc(
-      doc(db, 'orders', orderId),
-      {
-        status,
-        updatedAt: serverTimestamp(),
-      },
-      { merge: true }
-    );
-    return { ok: true };
-  } catch (err) {
-    return {
-      ok: false,
-      error:
-        err instanceof Error ? err.message : 'Ошибка обновления статуса заказа',
-    };
-  }
+export function updateOrderStatusStrict(id:string,status:OrderStatus) {
+  return updateHistory(id,{status});
 }
-
-export async function updateOrderAdminMetaStrict(
-  orderId: string,
-  patch: {
-    paymentStatus?: PaymentStatus;
-    isNonPickup?: boolean;
-  }
-): Promise<{ ok: boolean; error?: string }> {
-  try {
-    const payload: Record<string, unknown> = {
-      updatedAt: serverTimestamp(),
-    };
-    if (patch.paymentStatus !== undefined) {
-      payload.paymentStatus = patch.paymentStatus;
-    }
-    if (patch.isNonPickup !== undefined) {
-      payload.isNonPickup = patch.isNonPickup;
-    }
-    await setDoc(doc(db, 'orders', orderId), payload, { merge: true });
-    return { ok: true };
-  } catch (err) {
-    return {
-      ok: false,
-      error:
-        err instanceof Error
-          ? err.message
-          : 'Ошибка обновления данных заказа',
-    };
-  }
+export function updateOrderAdminMetaStrict(id:string,patch:{paymentStatus?:PaymentStatus;isNonPickup?:boolean}) {
+  return updateHistory(id,patch);
 }
 
 export async function updateUserLanguageStrict(
