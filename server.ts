@@ -1680,11 +1680,12 @@ async function startServer() {
 
   app.use(express.json({ limit: '25mb' }));
   // Historical receipts only. Never call the checkout or inventory APIs here.
-  app.post('/api/shop/checkout', async (req: Request,res: Response) => {
+  app.post(['/api/shop/checkout','/api/shop/guest-checkout'], async (req: Request,res: Response) => {
     res.set('Cache-Control','private, no-store');
     try {
-      const user=await verifyFirebaseIdTokenFromRequest(req);
-      if (!user) return res.sendStatus(401);
+      const guest=req.path==='/api/shop/guest-checkout';
+      const user=guest?null:await verifyFirebaseIdTokenFromRequest(req);
+      if (!guest && !user) return res.sendStatus(401);
       const {requestId,items,customer_name,customer_phone,delivery_type,delivery_address,
         payment_method,preferred_messenger,messenger_contact,guest_access_code}=req.body ?? {};
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId) ||
@@ -1703,8 +1704,8 @@ async function startServer() {
         contact?'[MCON:'+contact+']':'','[TOK:'+guest_access_code+']'].filter(Boolean).join(' | ');
       const db=getSupabaseAdminClient();
       if(!db) return res.sendStatus(503);
-      const {data,error}=await db.rpc('ll_checkout_v1',{p_uid:user.uid,p_request:requestId,p_items:items,
-        p_data:{fullName:customer_name,phone:customer_phone,customerEmail:user.email,deliveryType:delivery_type,
+      const {data,error}=await db.rpc(guest?'ll_guest_checkout_v1':'ll_checkout_v1',{...(user?{p_uid:user.uid}:{}),p_request:requestId,p_items:items,
+        p_data:{fullName:customer_name,phone:customer_phone,customerEmail:user?.email,deliveryType:delivery_type,
           deliveryMethod:delivery_type==='pickup'?'SELF_PICKUP':'CARRIER',branchOrAddress:address,
           carrier:delivery_type==='ukrposhta'?'UKRPOSHTA':'NOVA_POSHTA',paymentMethod:payment_method,
           preferredMessenger:preferred_messenger,messengerContact:contact,guestAccessCode:guest_access_code,encoded}});

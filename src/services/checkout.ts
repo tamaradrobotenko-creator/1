@@ -772,252 +772,23 @@ export async function submitOrderWithReserve(payload: OrderPayload, ownerUid?:st
     return {id:result.id,order_number:String(result.order_number),guest_access_code:attempt.code};
   }
 
-  // 0. Проверяем реальные остатки в public.product_variants до списания (для точной диагностики)
-  if (payload.items.length > 0) {
-    const variantIds = Array.from(
-      new Set(payload.items.map((i) => i.variant_id).filter(Boolean))
-    );
-    let precheckRows: Record<string, unknown>[] | null = null;
-    const precheckRes = await supabase
-      .from('product_variants')
-      .select('id, variant_size, variant_sku, stock_qty, reserved_qty, available_qty')
-      .in('id', variantIds);
-
-    if (!precheckRes.error) {
-      precheckRows = (precheckRes.data || []) as Record<string, unknown>[];
-    } else if (isMissingColumnOrTableError(precheckRes.error)) {
-      const fallbackRes = await supabase
-        .from('product_variants')
-        .select('*')
-        .in('id', variantIds);
-      if (!fallbackRes.error) {
-        precheckRows = (fallbackRes.data || []) as Record<string, unknown>[];
-      } else {
-        console.warn('[LoveLook Checkout] Stock pre-check warning:', fallbackRes.error);
-      }
-    } else {
-      console.warn('[LoveLook Checkout] Stock pre-check error:', precheckRes.error);
-    }
-
-    if (precheckRows) {
-      const byId = new Map(precheckRows.map((r) => [String(r.id), r]));
-      const debugSnapshot = payload.items.map((item, idx) => {
-        const row = byId.get(item.variant_id);
-        const stockQty = Number(row?.stock_qty ?? 0);
-        const reservedQty = Number(row?.reserved_qty ?? 0);
-        const availableQty =
-          row && row.available_qty !== undefined && row.available_qty !== null
-            ? Number(row.available_qty)
-            : Math.max(0, stockQty - reservedQty);
-        return {
-          variant_id: item.variant_id,
-          requested_qty: item.qty,
-          found: Boolean(row),
-          db_size: row?.variant_size ?? null,
-          stock_qty: row ? stockQty : null,
-          reserved_qty: row ? reservedQty : null,
-          available_qty: row ? availableQty : null,
-          label: payload.item_snapshots?.[idx]?.productName || item.variant_id,
-          chosen_size: payload.item_snapshots?.[idx]?.size || '',
-        };
-      });
-      console.info('[LoveLook Checkout] Stock pre-check:', debugSnapshot);
-
-      const missingOrEmpty = debugSnapshot.find(
-        (d) => !d.found || (d.available_qty ?? 0) < d.requested_qty
-      );
-      if (missingOrEmpty) {
-        const sizeNote = missingOrEmpty.chosen_size
-          ? ` (${missingOrEmpty.chosen_size})`
-          : '';
-        if (!missingOrEmpty.found) {
-          throw new Error(
-            `Варіант товару «${missingOrEmpty.label}»${sizeNote} не знайдено в таблиці product_variants (id: ${missingOrEmpty.variant_id}).`
-          );
-        }
-        throw new Error(
-          `Недостатньо залишку для «${missingOrEmpty.label}»${sizeNote}: доступно ${missingOrEmpty.available_qty} шт. (на складі: ${missingOrEmpty.stock_qty}, у резерві: ${missingOrEmpty.reserved_qty}, запитано: ${missingOrEmpty.requested_qty}).`
-        );
-      }
-    }
-  }
-
-  // 1. Атомарно резервируем остатки на складе (если есть Supabase-варианты)
-  if (payload.items.length > 0) {
-    const reservePayload = payload.items.map((i) => ({
-      variant_id: i.variant_id,
-      qty: i.qty,
-    }));
-
-    const { error: reserveError } = await supabase.rpc('reserve_order_items', {
-      p_items: reservePayload,
-    });
-
-    if (reserveError) {
-      const info = extractSupabaseErrorDetails(reserveError);
-      console.error('[LoveLook Checkout] RPC reserve_order_items failed:', {
-        error: reserveError,
-        info,
-        reservePayload,
-      });
-      if (isInsufficientStockError(reserveError)) {
-        throw new Error(
-          info.message || 'Товар закінчився під час оформлення'
-        );
-      }
-      throw new Error(
-        `Помилка резервування залишків (RPC reserve_order_items): ${info.summary}`
-      );
-    }
-  }
-
-  // 2. Считаем итоговую сумму заказа
-  const subtotal =
-    payload.items.length > 0
-      ? payload.items.reduce((sum, i) => sum + i.unit_price * i.qty, 0)
-      : (payload.item_snapshots || []).reduce(
-          (sum, i) => sum + i.unitPrice * i.qty,
-          0
-        );
-  const totalAmount = Math.max(subtotal - (payload.set_discount_amount || 0), 0);
-
-  // 3. Создаём шапку заказа: пишем расширенные поля + кодируем в delivery_address для 100% совместимости со схемой БД
-  const encodedAddress = encodeDeliveryWithPayment(
-    payload.delivery_address,
-    paymentMethod,
-    {
-      paymentStatus,
-      preferredMessenger,
-      messengerContact,
-      guestAccessCode: accessCode,
-    }
-  );
-
-  const baseOrderRow = {
-    customer_name: payload.customer_name,
-    customer_phone: payload.customer_phone,
-    delivery_type: payload.delivery_type,
-    delivery_address: encodedAddress,
-    total_amount: totalAmount,
-    set_discount_amount: payload.set_discount_amount || 0,
-  };
-
-  const extendedOrderRow = {
-    ...baseOrderRow,
-    payment_method: paymentMethod,
-    payment_status: paymentStatus,
-    order_status: 'NEW',
-    preferred_messenger: preferredMessenger,
-    messenger_contact: messengerContact || null,
-    guest_access_code: accessCode,
-  };
-
-  let order: {
-    id: string;
-    order_number?: string | null;
-    created_at?: string | null;
-  } | null = null;
-  let orderError: unknown = null;
-
-  const firstInsert = await supabase
-    .from('orders')
-    .insert(extendedOrderRow)
-    .select('id, order_number, created_at')
-    .single();
-  order = firstInsert.data;
-  orderError = firstInsert.error;
-
-  if (orderError && isMissingColumnOrTableError(orderError)) {
-    const retryBase = await supabase
-      .from('orders')
-      .insert(baseOrderRow)
-      .select('id, order_number, created_at')
-      .single();
-    order = retryBase.data;
-    orderError = retryBase.error;
-  }
-
-  // ВАЖНО: для гостя/покупателя RLS-политика orders_admin_select запрещает SELECT из orders,
-  // поэтому INSERT ... RETURNING (.select()) возвращает 42501 даже при разрешённом INSERT!
-  // Повторяем INSERT с клиентским UUID и БЕЗ .select() (Prefer: return=minimal).
-  if (orderError && isRlsOrPermissionError(orderError)) {
-    console.warn(
-      '[LoveLook Checkout] orders.insert().select() blocked by SELECT RLS; retrying insert without RETURNING:',
-      orderError
-    );
-    const clientOrderId = generateClientUuid();
-    const nowIso = new Date().toISOString();
-
-    let minimalErr: unknown = (
-      await supabase
-        .from('orders')
-        .insert({ id: clientOrderId, ...extendedOrderRow })
-    ).error;
-
-    if (minimalErr && isMissingColumnOrTableError(minimalErr)) {
-      minimalErr = (
-        await supabase
-          .from('orders')
-          .insert({ id: clientOrderId, ...baseOrderRow })
-      ).error;
-    }
-
-    if (!minimalErr) {
-      order = {
-        id: clientOrderId,
-        order_number: `LL-${clientOrderId.slice(0, 6).toUpperCase()}`,
-        created_at: nowIso,
-      };
-      orderError = null;
-    } else {
-      orderError = minimalErr;
-    }
-  }
-
-  if (orderError || !order) {
-    const info = extractSupabaseErrorDetails(orderError);
-    console.error('[LoveLook Checkout] orders.insert failed:', {
-      error: orderError,
-      info,
-    });
-    throw new Error(`Помилка створення замовлення (orders): ${info.summary}`);
-  }
-
-  // 4. Записываем позиции набора (для Supabase-вариантов)
-  if (payload.items.length > 0) {
-    const { error: itemsError } = await supabase.from('order_items').insert(
-      payload.items.map((item) => ({
-        order_id: order.id,
-        variant_id: item.variant_id,
-        qty: item.qty,
-        unit_price: item.unit_price,
-      }))
-    );
-
-    if (itemsError) {
-      const info = extractSupabaseErrorDetails(itemsError);
-      console.error('[LoveLook Checkout] order_items.insert failed:', {
-        error: itemsError,
-        info,
-        orderId: order.id,
-      });
-      throw new Error(
-        `Помилка збереження позицій замовлення (order_items): ${info.summary}`
-      );
-    }
-  }
-
-  const orderNumber = String(order.order_number ?? order.id);
-
-  // 5. Сохраняем/обновляем карточку клиента в Supabase (best-effort)
-  void upsertSupabaseCustomerCard({
-    fullName: payload.customer_name,
-    phone: payload.customer_phone,
-    preferredMessenger,
-    messengerContact,
-    lastOrderNumber: orderNumber,
+  const key=JSON.stringify(['guest',{...payload,guest_access_code:undefined}]);
+  if(retryCheckout?.key!==key) retryCheckout={key,requestId:crypto.randomUUID(),code:accessCode};
+  const attempt=retryCheckout;
+  const response=await fetch('/api/shop/guest-checkout',{
+    method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({...payload,requestId:attempt.requestId,guest_access_code:attempt.code,
+      payment_method:paymentMethod,preferred_messenger:preferredMessenger})
   });
-
+  if(!response.ok) throw Error('Перевірте наявність товарів / Проверьте наличие товаров');
+  const order=await response.json();
+  if(order.id!==attempt.requestId || !order.order_number || !Number.isFinite(order.total)) throw Error('Invalid receipt');
+  retryCheckout=undefined;
+  const totalAmount=order.total;
+  const orderNumber=String(order.order_number);
+  const encodedAddress=encodeDeliveryWithPayment(payload.delivery_address,paymentMethod,{
+    paymentStatus,preferredMessenger,messengerContact,guestAccessCode:attempt.code
+  });
   // 6. Сохраняем локальную гостевую квитанцию для мгновенного доступа в «Мои заказы» без регистрации
   const decodedClean = decodeDeliveryWithPayment(
     encodedAddress,
@@ -1035,7 +806,7 @@ export async function submitOrderWithReserve(payload: OrderPayload, ownerUid?:st
     orderStatus: 'NEW',
     preferredMessenger,
     messengerContact,
-    guestAccessCode: accessCode,
+    guestAccessCode: attempt.code,
     isNonPickup: false,
     totalAmount: Math.round(totalAmount),
     setDiscountAmount: Math.round(payload.set_discount_amount || 0),
@@ -1055,7 +826,7 @@ export async function submitOrderWithReserve(payload: OrderPayload, ownerUid?:st
   return {
     id: String(order.id),
     order_number: orderNumber,
-    guest_access_code: accessCode,
+    guest_access_code: attempt.code,
     record: localRecord,
   };
 }
