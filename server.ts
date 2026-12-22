@@ -1679,6 +1679,62 @@ async function startServer() {
   const port = Number(process.env.PORT || 3000);
 
   app.use(express.json({ limit: '25mb' }));
+  // Supabase state is server-only. Never accept a caller-supplied owner.
+  app.all('/api/customer/state', async (req: Request, res: Response) => {
+    res.set('Cache-Control', 'private, no-store');
+    try {
+      const user = await verifyFirebaseIdTokenFromRequest(req);
+      if (!user) return res.sendStatus(401);
+      const db = getSupabaseAdminClient();
+      if (!db) return res.sendStatus(503);
+      const table = () => db.from('ll_customer_state');
+      if (req.method === 'GET') {
+        const {data,error} = await table().select('profile,cart,revision').eq('uid',user.uid).maybeSingle();
+        if (error) return res.sendStatus(503);
+        return res.json({state:data});
+      }
+      if (req.method !== 'PUT') return res.sendStatus(405);
+      const {profile,cart,revision} = req.body ?? {};
+      if (!Number.isSafeInteger(revision) || revision < 0 || profile?.userId !== user.uid ||
+          !Array.isArray(profile.favoriteIds) || !profile.favoriteIds.every((v:unknown)=>typeof v==='string') ||
+          !Array.isArray(cart) || cart.length>500 || JSON.stringify(req.body).length>300000 ||
+          cart.some(i=>!i || i.userId!==user.uid || typeof i.id!=='string' || typeof i.productId!=='string' ||
+            typeof i.selectedSize!=='string' || !Number.isSafeInteger(i.quantity) || i.quantity<1) ||
+          new Set(cart.map(i=>i.id)).size!==cart.length) return res.sendStatus(400);
+      const values = {profile:{...profile,email:user.email},cart,revision:revision+1,updated_at:new Date().toISOString()};
+      const query = revision===0 ? table().insert({...values,uid:user.uid}) :
+        table().update(values).eq('uid',user.uid).eq('revision',revision);
+      const {data,error} = await query.select('revision').maybeSingle();
+      if (error && error.code!=='23505') return res.sendStatus(503);
+      if (!data) return res.sendStatus(409);
+      return res.json(data);
+    } catch { return res.sendStatus(503); }
+  });
+
+  app.all('/api/shop/storefront', async (req: Request,res: Response) => {
+    res.set('Cache-Control','no-store');
+    try {
+      if(req.method==='PUT'){
+        const staff=await verifyStaffCaller(req,true);
+        if(staff.ok===false) return res.sendStatus(staff.status);
+      }
+      const db = getSupabaseAdminClient();
+      if (!db) return res.sendStatus(503);
+      if (req.method==='GET') {
+        const {data,error}=await db.from('ll_storefront').select('config').eq('id','main').maybeSingle();
+        if (error) return res.sendStatus(503);
+        return res.json({config:data?.config ?? null});
+      }
+      if (req.method!=='PUT') return res.sendStatus(405);
+      const {groups,customButtons,hiddenButtonKeys}=req.body ?? {};
+      if (![groups,customButtons,hiddenButtonKeys].every(Array.isArray) ||
+          JSON.stringify(req.body).length>150000) return res.sendStatus(400);
+      const config={groups,customButtons,hiddenButtonKeys,updatedAt:Date.now()};
+      const {error}=await db.from('ll_storefront').upsert({id:'main',config,updated_at:new Date().toISOString()});
+      if(error) return res.sendStatus(503);
+      return res.json({config});
+    } catch { return res.sendStatus(503); }
+  });
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true });

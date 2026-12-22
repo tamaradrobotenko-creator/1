@@ -1,3 +1,4 @@
+import { buildStaffAuthHeaders } from './adminSession';
 import {
   getRedirectResult,
   signInWithPopup,
@@ -9,6 +10,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDocFromServer, getDocsFromServer,
   getDoc,
   getDocs,
   onSnapshot,
@@ -502,17 +504,19 @@ export async function checkIsAdmin(user: User): Promise<boolean> {
 
 // ---------- storefrontConfig/main (Readable Without Auth) ----------
 
-export function subscribeStorefrontConfig(
-  onData: (config: StorefrontConfig) => void
-): Unsubscribe {
-  return onSnapshot(
-    doc(db, 'storefrontConfig', 'main'),
-    (snap) => {
-      if (!snap.exists()) {
-        onData(DEFAULT_STOREFRONT_CONFIG);
-        return;
-      }
-      const data = snap.data() as Record<string, unknown>;
+const shopEvents = new EventTarget();
+export function subscribeStorefrontConfig(onData: (config: StorefrontConfig) => void): Unsubscribe {
+  let active = true;
+  let sequence = 0;
+  async function refresh() {
+    const seq = ++sequence;
+    try {
+      const res = await fetch('/api/shop/storefront', {cache:'no-store'});
+      if (!res.ok) throw Error();
+      const data = (await res.json()).config;
+      if (!active || seq!==sequence) return;
+      if (!data) return onData(DEFAULT_STOREFRONT_CONFIG);
+
       const groups: StorefrontGroup[] = Array.isArray(data.groups)
         ? (data.groups as Array<Record<string, unknown>>)
             .map((g, idx) => ({
@@ -551,18 +555,19 @@ export function subscribeStorefrontConfig(
         customButtons,
         updatedAt: data.updatedAt ? toMillis(data.updatedAt) : undefined,
       });
-    },
-    () => {
-      onData(DEFAULT_STOREFRONT_CONFIG);
-    }
-  );
-}
 
+    } catch { console.warn('Storefront settings unavailable'); }
+  }
+  void refresh();
+  window.addEventListener('focus',refresh);
+  shopEvents.addEventListener('shop',refresh);
+  return () => {active=false; window.removeEventListener('focus',refresh);shopEvents.removeEventListener('shop',refresh);};
+}
 export async function saveStorefrontConfigStrict(
   config: StorefrontConfig
 ): Promise<{ ok: boolean; error?: string }> {
   try {
-    await setDoc(doc(db, 'storefrontConfig', 'main'), {
+    const payload = {
       groups: config.groups.map((g, idx) => ({
         id: g.id,
         title: g.title,
@@ -580,8 +585,10 @@ export async function saveStorefrontConfigStrict(
         targetValue: b.targetValue,
         visible: Boolean(b.visible),
       })),
-      updatedAt: serverTimestamp(),
-    });
+    };
+    const res=await fetch('/api/shop/storefront',{method:'PUT', headers:await buildStaffAuthHeaders(),body:JSON.stringify(payload)});
+    if (!res.ok || !(await res.json()).config) throw Error('Storefront: '+res.status);
+    shopEvents.dispatchEvent(new Event('shop'));
     return { ok: true };
   } catch (err) {
     return {
@@ -738,11 +745,11 @@ export function createDefaultUserProfile(user: User): UserProfileDoc {
   };
 }
 
-export async function ensureAndLoadUserProfile(
+async function legacyProfile(
   user: User
 ): Promise<UserProfileDoc> {
   const ref = doc(db, 'users', user.uid);
-  const snap = await getDoc(ref);
+  const snap = await getDocFromServer(ref);
   if (snap.exists()) {
     const d = snap.data() as Record<string, unknown>;
     return {
@@ -776,67 +783,16 @@ export async function ensureAndLoadUserProfile(
     };
   }
 
-  const defaults = createDefaultUserProfile(user);
-  await setDoc(ref, {
-    userId: defaults.userId,
-    email: defaults.email,
-    displayName: defaults.displayName,
-    language: defaults.language,
-    tryOnEngineMode: defaults.tryOnEngineMode,
-    favoriteIds: defaults.favoriteIds,
-    deliveryMethod: defaults.deliveryMethod,
-    carrier: defaults.carrier,
-    pickupLocation: defaults.pickupLocation,
-    fullName: defaults.fullName,
-    phone: defaults.phone,
-    city: defaults.city,
-    branchOrAddress: defaults.branchOrAddress,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-  return defaults;
+  return createDefaultUserProfile(user);
 }
 
-export async function updateUserProfileStrict(
-  profile: UserProfileDoc
-): Promise<void> {
-  const ref = doc(db, 'users', profile.userId);
-  await setDoc(
-    ref,
-    {
-      userId: profile.userId,
-      email: profile.email,
-      displayName: profile.displayName,
-      language: profile.language,
-      tryOnEngineMode: profile.tryOnEngineMode,
-      favoriteIds: profile.favoriteIds,
-      deliveryMethod: profile.deliveryMethod,
-      carrier: profile.carrier,
-      pickupLocation: profile.pickupLocation,
-      fullName: profile.fullName,
-      phone: profile.phone,
-      preferredMessenger: profile.preferredMessenger ?? 'TELEGRAM',
-      messengerContact: profile.messengerContact ?? '',
-      city: profile.city,
-      branchOrAddress: profile.branchOrAddress,
-      updatedAt: serverTimestamp(),
-    },
-    { merge: true }
-  );
-}
-
-// ---------- users/{uid}/cart/{cartItemId} ----------
-
-export function subscribeUserCart(
-  uid: string,
-  onData: (items: CartDocItem[]) => void
-): Unsubscribe {
-  return onSnapshot(collection(db, 'users', uid, 'cart'), (snap) => {
+async function legacyCart(uid:string) {
+    const snap=await getDocsFromServer(collection(db,'users',uid,'cart'));
     const items: CartDocItem[] = snap.docs.map((d) => {
       const data = d.data() as Record<string, unknown>;
       return {
         id: d.id,
-        userId: String(data.userId ?? uid),
+        userId: uid,
         productId: String(data.productId ?? ''),
         selectedMetal: normalizeMetal(data.selectedMetal),
         selectedSize: String(data.selectedSize ?? ''),
@@ -845,141 +801,91 @@ export function subscribeUserCart(
         updatedAt: data.updatedAt ? toMillis(data.updatedAt) : undefined,
       };
     });
-    onData(items);
-  });
+    return items;
 }
 
-export async function addOrIncrementCartItem(
-  uid: string,
-  product: CatalogProduct,
-  selectedSize: string,
-  existingItems: CartDocItem[]
-): Promise<void> {
-  const match = existingItems.find(
-    (c) =>
-      c.productId === product.id &&
-      c.selectedMetal === product.defaultMetal &&
-      c.selectedSize === selectedSize
-  );
-
-  if (match) {
-    await setDoc(
-      doc(db, 'users', uid, 'cart', match.id),
-      {
-        userId: uid,
-        productId: match.productId,
-        selectedMetal: match.selectedMetal,
-        selectedSize: match.selectedSize,
-        quantity: match.quantity + 1,
-        updatedAt: serverTimestamp(),
-      },
-      { merge: true }
-    );
-    return;
+type CustomerState={revision:number;profile:UserProfileDoc;cart:CartDocItem[]};
+async function requestState(uid:string, value?:CustomerState) {
+  const user=auth.currentUser;
+  if (!user || user.uid!==uid) throw Error('Session changed');
+  const response=await fetch('/api/customer/state',{
+    method:value?'PUT':'GET', cache:'no-store',
+    headers:{Authorization:'Bearer '+await user.getIdToken(),'Content-Type':'application/json'},
+    body:value?JSON.stringify(value):undefined
+  });
+  if (auth.currentUser?.uid!==uid) throw Error('Session changed');
+  if (response.status===409) return undefined;
+  if (!response.ok) throw Error('Customer state: '+response.status);
+  const result=await response.json();
+  if (value && result.revision!==value.revision+1) throw Error('Write failed');
+  const state:CustomerState|null=value?{...value,revision:result.revision}:result.state;
+  if (state!==null && state?.profile?.userId!==uid) throw Error('Invalid owner');
+  return state;
+}
+export async function ensureAndLoadUserProfile(user:User):Promise<UserProfileDoc>{
+  let state=await requestState(user.uid);
+  if (state===null) {
+    const [profile,cart]=await Promise.all([legacyProfile(user),legacyCart(user.uid)]);
+    state=await requestState(user.uid,{revision:0,profile,cart}) ?? await requestState(user.uid);
   }
-
-  const cartItemId = `${product.id}_${selectedSize || 'std'}`.replace(
-    /[^a-zA-Z0-9_-]/g,
-    '_'
-  );
-  await setDoc(doc(db, 'users', uid, 'cart', cartItemId), {
-    userId: uid,
-    productId: product.id,
-    selectedMetal: product.defaultMetal,
-    selectedSize,
-    quantity: 1,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
+  if (!state) throw Error('Profile unavailable');
+  return state.profile;
 }
-
-export async function updateCartItemQuantity(
-  uid: string,
-  item: CartDocItem,
-  nextQty: number
-): Promise<void> {
-  const ref = doc(db, 'users', uid, 'cart', item.id);
-  if (nextQty <= 0) {
-    await deleteDoc(ref);
-    return;
-  }
-  await setDoc(
-    ref,
-    {
-      userId: uid,
-      productId: item.productId,
-      selectedMetal: item.selectedMetal,
-      selectedSize: item.selectedSize,
-      quantity: Math.round(nextQty),
-      updatedAt: serverTimestamp(),
-    },
-    { merge: true }
-  );
-}
-
-export async function removeCartItem(
-  uid: string,
-  cartItemId: string
-): Promise<void> {
-  await deleteDoc(doc(db, 'users', uid, 'cart', cartItemId));
-}
-
-export async function mergeGuestCartItems(
-  uid: string,
-  guestItems: CartDocItem[]
-): Promise<void> {
-  if (guestItems.length === 0) return;
-
-  const existingSnap = await getDocs(collection(db, 'users', uid, 'cart'));
-  const existing = existingSnap.docs.map((d) => {
-    const data = d.data() as Record<string, unknown>;
-    return {
-      id: d.id,
-      productId: String(data.productId ?? ''),
-      selectedMetal: normalizeMetal(data.selectedMetal),
-      selectedSize: String(data.selectedSize ?? ''),
-      quantity: Math.max(1, Math.round(Number(data.quantity ?? 1))),
-    };
-  });
-
-  const batch = writeBatch(db);
-  for (const g of guestItems) {
-    const match = existing.find(
-      (c) =>
-        c.productId === g.productId &&
-        c.selectedMetal === g.selectedMetal &&
-        c.selectedSize === g.selectedSize
-    );
-    if (match) {
-      batch.set(
-        doc(db, 'users', uid, 'cart', match.id),
-        {
-          userId: uid,
-          productId: match.productId,
-          selectedMetal: match.selectedMetal,
-          selectedSize: match.selectedSize,
-          quantity: match.quantity + Math.max(1, Math.round(g.quantity)),
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
-    } else {
-      const cartItemId = `${g.productId}_${g.selectedSize || 'std'}`.replace(
-        /[^a-zA-Z0-9_-]/g,
-        '_'
-      );
-      batch.set(doc(db, 'users', uid, 'cart', cartItemId), {
-        userId: uid,
-        productId: g.productId,
-        selectedMetal: g.selectedMetal,
-        selectedSize: g.selectedSize,
-        quantity: Math.max(1, Math.round(g.quantity)),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+let pending=Promise.resolve();
+function mutate(uid:string,change:(state:CustomerState)=>void) {
+  const task=pending.then(async()=>{
+    for(let i=0;i<4;i++){
+      const state=await requestState(uid);
+      if(!state) throw Error('Missing customer');
+      change(state);
+      if(await requestState(uid,state)){
+        shopEvents.dispatchEvent(new Event('cart'));
+        return;
+      }
     }
+    throw Error('Concurrent change');
+  });
+  pending=task.catch(()=>{});
+  return task;
+}
+export function updateUserProfileStrict(profile:UserProfileDoc){
+  return mutate(profile.userId,s=>{s.profile={...profile,updatedAt:Date.now()};});
+}
+export function subscribeUserCart(uid:string,onData:(items:CartDocItem[])=>void):Unsubscribe{
+  let seq=0;
+  async function refresh(){
+    const id=++seq;
+    try{
+      const state=await requestState(uid);
+      if(state && id===seq && auth.currentUser?.uid===uid) onData(state.cart);
+    }catch{ console.warn('Cart refresh unavailable'); }
   }
-  await batch.commit();
+  void refresh();
+  window.addEventListener('focus',refresh);
+  shopEvents.addEventListener('cart',refresh);
+  return ()=>{seq++;window.removeEventListener('focus',refresh);shopEvents.removeEventListener('cart',refresh);};
+}
+export function mergeGuestCartItems(uid:string,items:CartDocItem[]){
+  return mutate(uid,s=>{
+    for(const item of items){
+      const found=s.cart.find(c=>c.productId===item.productId && c.selectedSize===item.selectedSize && c.selectedMetal===item.selectedMetal);
+      if(found){found.quantity+=item.quantity;found.updatedAt=Date.now();}
+      else s.cart.push({...item,id:crypto.randomUUID(),userId:uid,createdAt:Date.now()});
+    }
+  });
+}
+export function addOrIncrementCartItem(uid:string,product:CatalogProduct,selectedSize:string,_existing:CartDocItem[]){
+  return mergeGuestCartItems(uid,[{id:'',userId:uid,productId:product.id,selectedMetal:product.defaultMetal,selectedSize,quantity:1}]);
+}
+export function updateCartItemQuantity(uid:string,item:CartDocItem,nextQty:number){
+  if(nextQty<=0)return removeCartItem(uid,item.id);
+  return mutate(uid,s=>{
+    const row=s.cart.find(c=>c.id===item.id);
+    if(row){row.quantity=nextQty;row.updatedAt=Date.now();}
+  });
+}
+export function removeCartItem(uid:string,id:string){
+  return mutate(uid,s=>{s.cart=s.cart.filter(c=>c.id!==id);});
 }
 
 // ---------- orders/{orderId} ----------

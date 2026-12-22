@@ -351,11 +351,15 @@ export default function App() {
         return;
       }
 
+      if (auth.currentUser?.uid !== fbUser.uid) return;
+      setAuthState(null); setUserProfile(null); setCartItems([]); setOrders([]);
+      try {
       const [isFirestoreAdmin, loadedProfile] = await Promise.all([
         checkIsAdmin(fbUser),
         ensureAndLoadUserProfile(fbUser),
       ]);
 
+      if (auth.currentUser?.uid !== fbUser.uid) return;
       const resolvedRole = await resolveUserRole({
         email: fbUser.email,
         emailVerified: fbUser.emailVerified,
@@ -393,6 +397,7 @@ export default function App() {
         }
       }
 
+      if (auth.currentUser?.uid !== fbUser.uid) return;
       setAuthState({
         uid: fbUser.uid,
         email: fbUser.email ?? '',
@@ -415,6 +420,9 @@ export default function App() {
         }
       } catch {
         // ignore
+      }
+      } catch {
+        if (auth.currentUser?.uid === fbUser.uid) setAuthError({message: 'Не вдалося завантажити профіль. Оновіть сторінку. / Не удалось загрузить профиль. Обновите страницу.'});
       }
     });
 
