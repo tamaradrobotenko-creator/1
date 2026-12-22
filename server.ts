@@ -1735,6 +1735,19 @@ async function startServer() {
       return res.json(data);
     } catch {return res.sendStatus(503);}
   });
+  app.get('/api/admin/orders', async (req: Request,res: Response) => {
+    res.set('Cache-Control','private, no-store');
+    try {
+      const staff=await verifyStaffCaller(req,true);
+      if (staff.ok===false) return res.sendStatus(staff.status);
+      const db=getSupabaseAdminClient();
+      if (!db) return res.sendStatus(503);
+      const {data,error}=await db.rpc('ll_admin_orders_v1');
+      if (error || !Array.isArray(data)) return res.sendStatus(503);
+      return res.json({orders:data});
+    } catch { return res.sendStatus(503); }
+  });
+
   app.all('/api/shop/history', async (req: Request, res: Response) => {
     res.set('Cache-Control', 'private, no-store');
     try {

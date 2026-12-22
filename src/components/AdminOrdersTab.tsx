@@ -99,6 +99,7 @@ export const AdminOrdersTab: React.FC<AdminOrdersTabProps> = ({
       const list = await fetchSupabaseOrders();
       setOrders(list);
     } catch (err: unknown) {
+      setOrders([]);
       setError(
         err instanceof Error ? err.message : 'Ошибка загрузки заказов Supabase'
       );
@@ -221,7 +222,7 @@ export const AdminOrdersTab: React.FC<AdminOrdersTabProps> = ({
         </div>
       )}
 
-      {!loading && filtered.length === 0 ? (
+      {!loading && !error && filtered.length === 0 ? (
         <div className="rounded-[24px] bg-[#16161C] border border-[#2B2A34] p-10 text-center">
           <Package className="w-8 h-8 text-[#E5C158] stroke-[1.3] mx-auto" />
           <p className="font-serif text-base text-[#F5F2EC] mt-2">

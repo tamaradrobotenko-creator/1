@@ -1,3 +1,4 @@
+import { buildStaffAuthHeaders } from '../lib/adminSession';
 import { auth } from '../lib/firebase';
 import { supabase } from '../lib/supabase';
 import {
@@ -926,20 +927,25 @@ async function queryOrdersSafe(
 }
 
 export async function fetchSupabaseOrders(): Promise<SupabaseOrderRecord[]> {
-  const rows = await queryOrdersSafe((sel) =>
-    supabase
-      .from('orders')
-      .select(sel)
-      .order('created_at', { ascending: false })
-      .limit(150)
-  );
-
-  const localMeta = loadAdminOrderMetaMap();
-  const localMap = new Map(
-    loadLocalGuestOrders().map((r) => [r.orderNumber.toLowerCase(), r])
-  );
-
-  return rows.map((row) => mapSupabaseOrderRow(row, localMeta, localMap));
+  const response = await fetch('/api/admin/orders', {
+    headers: await buildStaffAuthHeaders(), cache: 'no-store',
+  });
+  if ([401,403].includes(response.status)) {
+    throw Error('Увійдіть в адмінпанель знову / Войдите в админку повторно');
+  }
+  if (!response.ok) throw Error('Не вдалося завантажити замовлення / Не удалось загрузить заказы');
+  const {orders} = await response.json();
+  if (!Array.isArray(orders)) throw Error('Invalid order list');
+  return orders.map((row: Record<string,unknown>)=>{
+    const result=mapSupabaseOrderRow(row,{});
+    if(Array.isArray(row.legacy_items)){
+      result.items=row.legacy_items.map((label,index)=>({
+        id:result.id+'-'+index, productName:String(label), size:'',sku:'',qty:1,
+        unitPrice: Array.isArray(row.legacy_items) && row.legacy_items.length===1 ? result.totalAmount : 0,
+      }));
+    }
+    return result;
+  });
 }
 
 async function guestLookup(selector:{number?:string;phone?:string},raw:string) {
