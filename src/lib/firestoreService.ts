@@ -1155,11 +1155,16 @@ export async function placeOrderStrict(params: {
       }
     }
 
-    // Clear user's cart
-    const cartSnap = await getDocs(collection(db, 'users', params.uid, 'cart'));
-    const clearBatch = writeBatch(db);
-    cartSnap.docs.forEach((d) => clearBatch.delete(d.ref));
-    await clearBatch.commit();
+    // The order is already saved. Only remove items included in this checkout.
+    try {
+      const clearBatch = writeBatch(db);
+      for (const item of params.cartItems) {
+        clearBatch.delete(doc(db, 'users', params.uid, 'cart', item.id));
+      }
+      await clearBatch.commit();
+    } catch {
+      console.warn('[LoveLook] Cart cleanup pending');
+    }
 
     return { ok: true, orderNumber };
   } catch (err) {
