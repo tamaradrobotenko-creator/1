@@ -99,13 +99,15 @@ export const AdminOrdersTab: React.FC<AdminOrdersTabProps> = ({
       const list = await fetchSupabaseOrders();
       setOrders(list);
     } catch (err: unknown) {
-      setError(
-        err instanceof Error ? err.message : 'Ошибка загрузки заказов Supabase'
-      );
+      setOrders([]);
+      const denied = err instanceof Error && ['401', '403'].includes(err.message);
+      setError(denied
+        ? (lang === 'UA' ? 'Потрібен вхід адміністратора.' : 'Нужен вход администратора.')
+        : (lang === 'UA' ? 'Не вдалося завантажити замовлення. Спробуйте ще раз.' : 'Не удалось загрузить заказы. Попробуйте ещё раз.'));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [lang]);
 
   useEffect(() => {
     void loadOrders();
@@ -165,7 +167,7 @@ export const AdminOrdersTab: React.FC<AdminOrdersTabProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="font-serif text-lg font-semibold text-[#F5F2EC]">
-              {t(lang, 'allOrders')} ({orders.length})
+              {t(lang, 'allOrders')} {!error && !loading && '(' + orders.length + ')'}
             </h2>
           </div>
           <button
@@ -221,7 +223,7 @@ export const AdminOrdersTab: React.FC<AdminOrdersTabProps> = ({
         </div>
       )}
 
-      {!loading && filtered.length === 0 ? (
+      {!error && !loading && filtered.length === 0 ? (
         <div className="rounded-[24px] bg-[#16161C] border border-[#2B2A34] p-10 text-center">
           <Package className="w-8 h-8 text-[#E5C158] stroke-[1.3] mx-auto" />
           <p className="font-serif text-base text-[#F5F2EC] mt-2">

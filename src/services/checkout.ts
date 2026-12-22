@@ -1130,20 +1130,26 @@ async function queryOrdersSafe(
 }
 
 export async function fetchSupabaseOrders(): Promise<SupabaseOrderRecord[]> {
-  const rows = await queryOrdersSafe((sel) =>
-    supabase
-      .from('orders')
-      .select(sel)
-      .order('created_at', { ascending: false })
-      .limit(150)
-  );
+  const { buildStaffAuthHeaders } = await import('../lib/adminSession');
+  const response = await fetch('/api/admin/orders', {
+    headers: await buildStaffAuthHeaders(), cache: 'no-store', redirect: 'error',
+  });
+  if (!response.ok) throw new Error(String(response.status));
+  const rows: Record<string, unknown>[] = await response.json();
+  if (!Array.isArray(rows)) throw new Error('Invalid order list');
 
   const localMeta = loadAdminOrderMetaMap();
   const localMap = new Map(
     loadLocalGuestOrders().map((r) => [r.orderNumber.toLowerCase(), r])
   );
 
-  return rows.map((row) => mapSupabaseOrderRow(row, localMeta, localMap));
+  return rows.map((row) => {
+    const order = mapSupabaseOrderRow(row, localMeta, localMap);
+    if (['CANCELLED', 'DELIVERED', 'SHIPPED', 'CONFIRMED'].includes(String(row.order_status))) {
+      order.orderStatus = normalizeOrderStatus(row.order_status);
+    }
+    return order;
+  });
 }
 
 function matchesGuestCode(order: SupabaseOrderRecord, inputCode: string): boolean {
