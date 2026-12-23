@@ -1,7 +1,7 @@
 import { AppLanguage, ContactMessenger } from '../types/jewelry';
 
 const DEFAULT_TELEGRAM_BOT = 'LoveLookJewelryBot';
-const DEFAULT_VIBER_PHONE = '380670000000';
+const DEFAULT_VIBER_PHONE = '380955021170';
 
 function getTelegramBotUsername(): string {
   const raw = String(import.meta.env.VITE_TELEGRAM_BOT_USERNAME || '').trim();
