@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { validateOrderPatch } from './src/lib/adminOrderState.ts';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import net from 'node:net';
@@ -1746,6 +1747,44 @@ async function startServer() {
       if (error || !Array.isArray(data)) return res.sendStatus(503);
       return res.json({orders:data});
     } catch { return res.sendStatus(503); }
+  });
+
+  // Authoritative write through the same receipt trigger used by Telegram.
+  // Old orders without linked receipts and archived snapshots remain visible/read-only.
+  app.patch('/api/admin/orders/:id', async (req: Request,res: Response) => {
+    res.set('Cache-Control','private, no-store');
+    try {
+      const staff=await verifyStaffCaller(req,true);
+      if (staff.ok===false) return res.sendStatus(staff.status);
+      const id=String(req.params.id);
+      const {revision,patch}=req.body ?? {};
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ||
+           !Number.isSafeInteger(revision) || revision<0 || revision>=2147483647) return res.sendStatus(400);
+      const db=getSupabaseAdminClient();
+      if(!db) return res.sendStatus(503);
+      const {data:order,error:orderError}=await db.from('orders').select('id,delivery_type,status').eq('id',id).maybeSingle();
+      if(orderError) return res.sendStatus(503);
+      if(!order) return res.sendStatus(409);
+      const {data:receipt,error:receiptError}=await db.from('ll_order_history').select('id,revision,snapshot').eq('order_id',id).maybeSingle();
+      if(receiptError) return res.sendStatus(503);
+      if(!receipt || receipt.revision!==revision || !receipt.snapshot || typeof receipt.snapshot!=='object') return res.sendStatus(409);
+      const snapshot=receipt.snapshot as Record<string,unknown>;
+      const underlyingStatus=snapshot.status==='DELIVERED'?'completed':snapshot.status==='SHIPPED'?'confirmed':String(snapshot.status).toLowerCase();
+      if(underlyingStatus!==order.status) return res.sendStatus(409);
+      const validation=validateOrderPatch(patch,snapshot.status,order.delivery_type);
+      if(validation.ok===false) return res.sendStatus(validation.code);
+      const changes=validation.changes;
+      if(Object.keys(changes).every(k=>changes[k]===snapshot[k])) return res.json({ok:true,revision});
+      const saved=await db.from('ll_order_history').update({
+        snapshot:{...snapshot,...changes,updatedAt:Date.now()}, revision:revision+1
+      }).eq('id',receipt.id).eq('order_id',id).eq('revision',revision).select('id').maybeSingle();
+      if(saved.error) {
+        // The database trigger enforces stock/reservation consistency and final order rules.
+        return res.sendStatus(['P0001','23514','40001','40P01'].includes(saved.error.code)?409:503);
+      }
+      if(!saved.data) return res.sendStatus(409);
+      return res.json({ok:true,revision:revision+1});
+    } catch {return res.sendStatus(503);}
   });
 
   app.all('/api/shop/history', async (req: Request, res: Response) => {

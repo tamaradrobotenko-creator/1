@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CreditCard,
@@ -32,19 +32,12 @@ import {
   PaymentStatus,
   PickupLocation,
 } from '../types/jewelry';
+import { allowedOrderStatuses } from '../lib/adminOrderState';
 import { buildMessengerOrderLink } from '../utils/messengerLinks';
 
 interface AdminOrdersTabProps {
   lang?: AppLanguage;
 }
-
-const ALL_ORDER_STATUSES: OrderStatus[] = [
-  'NEW',
-  'CONFIRMED',
-  'SHIPPED',
-  'DELIVERED',
-  'CANCELLED',
-];
 
 const ALL_PAYMENT_STATUSES: PaymentStatus[] = [
   'UNPAID',
@@ -91,6 +84,9 @@ export const AdminOrdersTab: React.FC<AdminOrdersTabProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<OrdersFilter>('ALL');
   const [query, setQuery] = useState('');
+  const [saving, setSaving] = useState(false);
+  const saveLock = useRef(false);
+  const [saveError, setSaveError] = useState<string|null>(null);
 
   const loadOrders = useCallback(async () => {
     setLoading(true);
@@ -124,18 +120,27 @@ export const AdminOrdersTab: React.FC<AdminOrdersTabProps> = ({
     return map;
   }, [orders]);
 
-  const updateOrderLocal = (
-    orderId: string,
+  const updateOrderLocal = async (
+    order: SupabaseOrderRecord,
     patch: {
       orderStatus?: OrderStatus;
       paymentStatus?: PaymentStatus;
       isNonPickup?: boolean;
     }
   ) => {
-    saveSupabaseOrderAdminMeta(orderId, patch);
-    setOrders((prev) =>
-      prev.map((o) => (o.id === orderId ? { ...o, ...patch } : o))
-    );
+    if (saveLock.current || order.adminRevision === undefined || order.adminArchived) return;
+    if (patch.orderStatus === 'CANCELLED' && patch.orderStatus !== order.orderStatus &&
+      !window.confirm(lang==='UA'?'Скасувати замовлення? Резерв буде звільнено.':'Отменить заказ? Резерв будет снят.')) return;
+    saveLock.current=true; setSaving(true); setSaveError(null);
+    try {
+      await saveSupabaseOrderAdminMeta(order.id, order.adminRevision, patch);
+      await loadOrders();
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Не удалось сохранить заказ');
+      await loadOrders(); // read back authoritative state; do not keep optimistic edits
+    } finally {
+      saveLock.current=false; setSaving(false);
+    }
   };
 
   const filtered = useMemo(() => {
@@ -171,12 +176,12 @@ export const AdminOrdersTab: React.FC<AdminOrdersTabProps> = ({
           </div>
           <button
             type="button"
-            onClick={() => void loadOrders()}
-            disabled={loading}
+            onClick={() => { setFilter('ALL'); setQuery(''); setSaveError(null); void loadOrders(); }}
+            disabled={loading || saving}
             className="inline-flex items-center gap-1.5 min-h-[34px] px-3 rounded-full bg-[#1F1F27] border border-[#2E2D38] text-xs text-[#E5C158] hover:border-[#E5C158]/60 disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            <span>{lang === 'UA' ? 'Оновити' : 'Обновить'}</span>
+            <span>{lang === 'UA' ? 'Оновити всі' : 'Обновить все'}</span>
           </button>
         </div>
 
@@ -216,6 +221,7 @@ export const AdminOrdersTab: React.FC<AdminOrdersTabProps> = ({
         </div>
       </div>
 
+      {saveError && (<div role="alert" className="rounded-2xl bg-rose-950/50 border border-rose-500/40 px-4 py-3 text-xs text-rose-200">{saveError}</div>)}
       {error && (
         <div className="rounded-2xl bg-rose-950/50 border border-rose-500/40 px-4 py-3 text-xs text-rose-200">
           {error}
@@ -238,6 +244,8 @@ export const AdminOrdersTab: React.FC<AdminOrdersTabProps> = ({
               nonPickupCount: ord.isNonPickup ? 1 : 0,
             };
 
+            const readOnly = ord.adminArchived || ord.adminRevision === undefined;
+            const statuses = allowedOrderStatuses(ord.orderStatus, ord.deliveryType);
             return (
               <div
                 key={ord.id}
@@ -370,19 +378,21 @@ export const AdminOrdersTab: React.FC<AdminOrdersTabProps> = ({
                   </span>
                 </div>
 
+                {readOnly && <p className="text-xs text-neutral-400">{lang==='UA'?'Архів або старе замовлення без пов’язаної квитанції: лише перегляд.':'Архив или старый заказ без связанной квитанции: только просмотр.'}</p>}
                 {/* Admin quick selectors */}
                 <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#2B2A34]">
                   <select
                     aria-label="Order status"
+                    disabled={readOnly || loading || saving || statuses.length===1}
                     value={ord.orderStatus}
                     onChange={(e) =>
-                      updateOrderLocal(ord.id, {
+                      updateOrderLocal(ord, {
                         orderStatus: e.target.value as OrderStatus,
                       })
                     }
                     className="min-h-[32px] px-3 rounded-full bg-[#0F0F14] border border-[#2E2D38] text-xs text-[#F5F2EC]"
                   >
-                    {ALL_ORDER_STATUSES.map((st) => (
+                    {statuses.map((st) => (
                       <option key={st} value={st}>
                         {ORDER_STATUS_NAMES[lang][st]}
                       </option>
@@ -391,9 +401,10 @@ export const AdminOrdersTab: React.FC<AdminOrdersTabProps> = ({
 
                   <select
                     aria-label="Payment status"
+                    disabled={readOnly || loading || saving}
                     value={ord.paymentStatus}
                     onChange={(e) =>
-                      updateOrderLocal(ord.id, {
+                      updateOrderLocal(ord, {
                         paymentStatus: e.target.value as PaymentStatus,
                       })
                     }
@@ -408,8 +419,9 @@ export const AdminOrdersTab: React.FC<AdminOrdersTabProps> = ({
 
                   <button
                     type="button"
+                    disabled={readOnly || loading || saving}
                     onClick={() =>
-                      updateOrderLocal(ord.id, {
+                      updateOrderLocal(ord, {
                         isNonPickup: !ord.isNonPickup,
                       })
                     }

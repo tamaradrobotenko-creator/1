@@ -68,6 +68,8 @@ export interface SupabaseOrderRecord {
   setDiscountAmount: number;
   createdAt: string;
   items: SupabaseOrderItemView[];
+  adminRevision?: number;
+  adminArchived?: boolean;
 }
 
 interface AdminOrderMetaOverride {
@@ -938,6 +940,8 @@ export async function fetchSupabaseOrders(): Promise<SupabaseOrderRecord[]> {
   if (!Array.isArray(orders)) throw Error('Invalid order list');
   return orders.map((row: Record<string,unknown>)=>{
     const result=mapSupabaseOrderRow(row,{});
+    if (typeof row.admin_revision === 'number' && Number.isSafeInteger(row.admin_revision) && row.admin_revision>=0) result.adminRevision=row.admin_revision;
+    result.adminArchived=row.admin_archived===true;
     if(Array.isArray(row.legacy_items)){
       result.items=row.legacy_items.map((label,index)=>({
         id:result.id+'-'+index, productName:String(label), size:'',sku:'',qty:1,
@@ -982,30 +986,16 @@ export async function syncLocalGuestOrdersWithSupabase(){
   return loadLocalGuestOrders().sort((a,b)=>Date.parse(b.createdAt)-Date.parse(a.createdAt));
 }
 
-export function saveSupabaseOrderAdminMeta(
-  orderId: string,
-  patch: AdminOrderMetaOverride
-): void {
-  const current = loadAdminOrderMetaMap();
-  current[orderId] = {
-    ...(current[orderId] || {}),
-    ...patch,
-  };
-  saveAdminOrderMetaMap(current);
-
-  // Best-effort sync to Supabase `orders` if extended status columns exist
-  const dbPatch: Record<string, unknown> = {};
-  if (patch.orderStatus !== undefined) dbPatch.order_status = patch.orderStatus;
-  if (patch.paymentStatus !== undefined) dbPatch.payment_status = patch.paymentStatus;
-  if (patch.isNonPickup !== undefined) dbPatch.is_non_pickup = patch.isNonPickup;
-
-  if (Object.keys(dbPatch).length > 0) {
-    void supabase
-      .from('orders')
-      .update(dbPatch)
-      .eq('id', orderId)
-      .then(() => {
-        // ignore missing-column errors silently
-      });
-  }
+export async function saveSupabaseOrderAdminMeta(
+  orderId: string, revision: number, patch: AdminOrderMetaOverride,
+): Promise<void> {
+  const response=await fetch('/api/admin/orders/'+encodeURIComponent(orderId), {
+    method:'PATCH',headers:{...await buildStaffAuthHeaders(),'Content-Type':'application/json'},
+    cache:'no-store',body:JSON.stringify({revision,patch}),
+  });
+  if([401,403].includes(response.status)) throw Error('Увійдіть в адмінпанель знову / Войдите в админку повторно');
+  if(response.status===409) throw Error('Замовлення змінилося або дію заборонено / Заказ изменился или действие недоступно');
+  if(!response.ok) throw Error('Не вдалося зберегти / Не удалось сохранить заказ');
+  const result=await response.json();
+  if(result.ok!==true) throw Error('Не підтверджено збереження / Сохранение не подтверждено');
 }
