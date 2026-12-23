@@ -1,3 +1,4 @@
+import { TelegramDraftPhoto } from './TelegramDraftPhoto';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -847,6 +848,8 @@ export const AdminCatalogEditor: React.FC<AdminCatalogEditorProps> = ({
                           loading="lazy"
                           className="w-full h-full object-cover"
                         />
+                      ) : row.publication_status === 'draft' ? (
+                        <TelegramDraftPhoto id={row.id} isUa={isUa} />
                       ) : (
                         <Package className="w-6 h-6 text-neutral-600" />
                       )}

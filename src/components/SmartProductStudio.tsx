@@ -1,3 +1,4 @@
+import { TelegramDraftPhoto } from './TelegramDraftPhoto';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -1635,8 +1636,8 @@ export const SmartProductStudio: React.FC<SmartProductStudioProps> = ({
   };
 
   // Non-destructive AR background removal using existing spriteProcessing.ts utilities
-  const handlePrepareArFromSource = useCallback(async () => {
-    const src = arSourceMode === 'technical' && technicalArPhotoUrl ? technicalArPhotoUrl : storefrontSourceUrl;
+  const handlePrepareArFromSource = useCallback(async (privateUrl?: string) => {
+    const src = privateUrl || (arSourceMode === 'technical' && technicalArPhotoUrl ? technicalArPhotoUrl : storefrontSourceUrl);
     if (!src) {
       const msg = isUa
         ? 'Спочатку завантажте фото товару в розділі 02.'
@@ -1666,7 +1667,7 @@ export const SmartProductStudio: React.FC<SmartProductStudioProps> = ({
       }
       const outDataUrl = await blobToDataUrl(finalBlob);
       const outHash = await computeDataUrlContentHash(outDataUrl);
-      setActiveArUrl(outDataUrl, origDataUrl, outHash);
+      setActiveArUrl(outDataUrl, privateUrl ? outDataUrl : origDataUrl, outHash);
       setArNotice(
         isUa
           ? 'Фон видалено без генерації. Перевірте контури або підкоригуйте маску вручну.'
@@ -3269,6 +3270,10 @@ export const SmartProductStudio: React.FC<SmartProductStudioProps> = ({
             )}
 
             {/* Single unified storefront gallery manager (no duplicate heading; includes direct AR selection per photo) */}
+            {initialProduct?.published === false && !isDuplicateSeed && (
+              <TelegramDraftPhoto id={initialProduct.id} isUa={isUa} busy={arBusy}
+                prepare={url => void handlePrepareArFromSource(url)} />
+            )}
             <AdminProductPhotoManager
               lang={lang}
               photos={photos}
