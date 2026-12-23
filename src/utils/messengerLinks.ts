@@ -9,17 +9,6 @@ function getTelegramBotUsername(): string {
   return cleaned || DEFAULT_TELEGRAM_BOT;
 }
 
-function getViberPublicUri(): string {
-  const raw = String(import.meta.env.VITE_VIBER_PUBLIC_URI || '').trim();
-  return raw.replace(/[^a-zA-Z0-9._-]/g, '');
-}
-
-function getViberPhoneDigits(): string {
-  const raw = String(import.meta.env.VITE_VIBER_PHONE || '').trim();
-  const digits = raw.replace(/\D/g, '');
-  return digits.length >= 10 ? digits : DEFAULT_VIBER_PHONE;
-}
-
 /**
  * Generates an easy-to-type 6-character tracking code for guest order access.
  * Uses crypto.getRandomValues and avoids ambiguous characters (0/O, 1/I/L).
@@ -69,26 +58,13 @@ export function buildTelegramOrderLink(params: {
 }
 
 /**
- * Builds a safe Viber deep link (public account with order context or direct chat by store number).
+ * Opens the store chat without sharing order credentials.
  */
-export function buildViberOrderLink(params: {
+export function buildViberOrderLink(_params: {
   orderNumber: string;
   accessCode?: string;
 }): string {
-  const publicUri = getViberPublicUri();
-  const cleanOrder = params.orderNumber.replace(/[^a-zA-Z0-9-]/g, '').slice(0, 28);
-  const cleanCode = (params.accessCode || '')
-    .replace(/[^a-zA-Z0-9]/g, '')
-    .toUpperCase()
-    .slice(0, 12);
-
-  if (publicUri) {
-    const context = cleanCode ? `order_${cleanOrder}_${cleanCode}` : `order_${cleanOrder}`;
-    return `viber://pa?chatURI=${encodeURIComponent(publicUri)}&context=${encodeURIComponent(context)}`;
-  }
-
-  const digits = getViberPhoneDigits();
-  return `viber://chat?number=%2B${digits}`;
+  return `viber://chat?number=%2B${DEFAULT_VIBER_PHONE}`;
 }
 
 export function buildMessengerOrderLink(params: {
