@@ -50,12 +50,12 @@ export function StoreContacts({lang}:Props){
  }
  return <details onToggle={e=>{if(e.currentTarget.open&&!draft&&!busy)void request(false)}} className="my-3 rounded-2xl bg-[#18181e] p-4 text-sm text-white">
  <summary className="cursor-pointer text-[#E5C158] font-semibold">{ua?'Налаштування · Контакти магазину':'Настройки · Контакты магазина'}</summary>
- <p className="my-3 text-neutral-300">{ua?'Увімкнені контакти видно всім. Для Telegram вкажіть ім’я продавця.':'Включённые контакты видны всем. Для Telegram укажите имя продавца.'}</p>
+ <p className="my-3 text-neutral-300">{ua?'Увімкнені контакти видно всім. Для Telegram вкажіть @username або номер телефону продавця.':'Включённые контакты видны всем. Для Telegram укажите @username или номер телефона продавца.'}</p>
  {draft&&<fieldset disabled={busy} className="grid gap-3 sm:grid-cols-2">{channels.map(k=>{
  const field=draft.settings[k];
  const patch=(p:Partial<typeof field>)=>{say('');set({...draft,settings:{...draft.settings,[k]:{...field,...p}}})};
  return <div key={k}><label className="flex items-center gap-2"><input type="checkbox" checked={field.enabled} onChange={e=>patch({enabled:e.target.checked})}/>{labels[k]}</label>
- <input aria-label={labels[k]} autoCapitalize="none" placeholder={k==='phone'||k==='viber'?'+380XXXXXXXXX':'@username'} value={field.value} onChange={e=>patch({value:e.target.value})} className="mt-1 w-full rounded-lg bg-black p-3 text-white"/></div>
+ <input aria-label={labels[k]} autoCapitalize="none" placeholder={k==='phone'||k==='viber'?'+380XXXXXXXXX':k==='telegram'?'@username, +380XXXXXXXXX':'@username'} value={field.value} onChange={e=>patch({value:e.target.value})} className="mt-1 w-full rounded-lg bg-black p-3 text-white"/></div>
  })}</fieldset>}
  {draft&&<button type="button" disabled={busy} onClick={()=>request(true)} className="mt-4 rounded-full px-5 py-3 bg-[#E5C158] text-black">{ua?'Зберегти':'Сохранить'}</button>}
  <button type="button" disabled={busy} onClick={()=>request(false)} className="px-4 py-3">{ua?'Оновити форму':'Обновить форму'}</button>

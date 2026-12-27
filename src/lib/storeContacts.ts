@@ -7,7 +7,7 @@ export function normalizeContacts(raw:unknown):Contacts {
     const field=(raw as Contacts)?.[key];
     if(typeof field?.enabled!=='boolean'||typeof field.value!=='string'||field.value.length>100)throw Error(key);
     let value=field.value.trim();
-    const numeric=key==='phone'||key==='viber';
+    const numeric=key==='phone'||key==='viber'||(key==='telegram'&& (value.startsWith('+')||value.startsWith('380')));
     if(numeric){
       value=value.replace(/[\s()-]/g,'');
       if(/^380\d{9}$/.test(value))value='+'+value;
