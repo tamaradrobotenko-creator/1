@@ -1,3 +1,4 @@
+import { ContactLinks } from './StoreContacts';
 import React, { useEffect, useState } from 'react';
 import {
   Check,
@@ -56,7 +57,7 @@ import {
 } from '../services/pickupPoints';
 import {
   buildGuestOrderShareUrl,
-  buildMessengerOrderLink,
+
   buildMessengerOrderSummaryText,
 } from '../utils/messengerLinks';
 import { CatalogImage } from './CatalogImage';
@@ -596,11 +597,7 @@ export const BagScreen: React.FC<BagScreenProps> = ({
 
   // Подробный экран подтверждения заказа с номером, кодом отслеживания, составом и ссылкой на мессенджер
   if (placedOrderSummary) {
-    const messengerHref = buildMessengerOrderLink({
-      messenger: placedOrderSummary.preferredMessenger,
-      orderNumber: placedOrderSummary.orderNumber,
-      accessCode: placedOrderSummary.accessCode,
-    });
+
     const shareUrl = buildGuestOrderShareUrl({
       orderNumber: placedOrderSummary.orderNumber,
       accessCode: placedOrderSummary.accessCode,
@@ -734,28 +731,7 @@ export const BagScreen: React.FC<BagScreenProps> = ({
 
         {/* Кнопка открытия выбранного мессенджера (Telegram-бот с параметром заказа или Viber-чат) */}
         <div className="space-y-2">
-          <a
-            href={messengerHref}
-            target="_blank"
-            rel="noopener noreferrer"
-            className={`w-full min-h-[46px] px-5 rounded-full text-xs font-semibold flex items-center justify-center gap-2 transition-colors ${
-              placedOrderSummary.preferredMessenger === 'TELEGRAM'
-                ? 'bg-[#229ED9] text-white hover:bg-[#29ADEB]'
-                : 'bg-[#7360F2] text-white hover:bg-[#8270FF]'
-            }`}
-          >
-            {placedOrderSummary.preferredMessenger === 'TELEGRAM' ? (
-              <Send className="w-4 h-4" />
-            ) : (
-              <MessageCircle className="w-4 h-4" />
-            )}
-            <span>
-              {placedOrderSummary.preferredMessenger === 'TELEGRAM'
-                ? t(lang, 'openTelegramBotCta')
-                : t(lang, 'openViberChatCta')}
-            </span>
-            <ExternalLink className="w-3.5 h-3.5 opacity-80" />
-          </a>
+          <ContactLinks lang={lang} />
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <button

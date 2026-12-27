@@ -1,14 +1,5 @@
 import { AppLanguage, ContactMessenger } from '../types/jewelry';
 
-const DEFAULT_TELEGRAM_BOT = 'LoveLookJewelryBot';
-const DEFAULT_VIBER_PHONE = '380955021170';
-
-function getTelegramBotUsername(): string {
-  const raw = String(import.meta.env.VITE_TELEGRAM_BOT_USERNAME || '').trim();
-  const cleaned = raw.replace(/^@+/, '').replace(/[^a-zA-Z0-9_]/g, '');
-  return cleaned || DEFAULT_TELEGRAM_BOT;
-}
-
 /**
  * Generates an easy-to-type 6-character tracking code for guest order access.
  * Uses crypto.getRandomValues and avoids ambiguous characters (0/O, 1/I/L).
@@ -28,53 +19,6 @@ export function generateGuestAccessCode(): string {
     out += alphabet[bytes[i] % alphabet.length];
   }
   return out;
-}
-
-/**
- * Sanitizes an order number / code for Telegram deep-link `start` parameter
- * (Telegram Bot API allows A-Z, a-z, 0-9, _ and -, max 64 characters).
- */
-export function sanitizeTelegramStartParam(raw: string): string {
-  return raw.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
-}
-
-/**
- * Builds an https://t.me/<bot>?start=order_<num>_<code> link for Telegram bot handoff.
- */
-export function buildTelegramOrderLink(params: {
-  orderNumber: string;
-  accessCode?: string;
-}): string {
-  const bot = getTelegramBotUsername();
-  const cleanOrder = params.orderNumber.replace(/[^a-zA-Z0-9-]/g, '').slice(0, 28);
-  const cleanCode = (params.accessCode || '')
-    .replace(/[^a-zA-Z0-9]/g, '')
-    .toUpperCase()
-    .slice(0, 12);
-  const startParam = sanitizeTelegramStartParam(
-    cleanCode ? `order_${cleanOrder}_${cleanCode}` : `order_${cleanOrder}`
-  );
-  return `https://t.me/${bot}?start=${encodeURIComponent(startParam)}`;
-}
-
-/**
- * Opens the store chat without sharing order credentials.
- */
-export function buildViberOrderLink(_params: {
-  orderNumber: string;
-  accessCode?: string;
-}): string {
-  return `viber://chat?number=%2B${DEFAULT_VIBER_PHONE}`;
-}
-
-export function buildMessengerOrderLink(params: {
-  messenger: ContactMessenger;
-  orderNumber: string;
-  accessCode?: string;
-}): string {
-  return params.messenger === 'VIBER'
-    ? buildViberOrderLink(params)
-    : buildTelegramOrderLink(params);
 }
 
 /**

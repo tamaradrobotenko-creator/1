@@ -33,7 +33,7 @@ import {
   PickupLocation,
 } from '../types/jewelry';
 import { allowedOrderStatuses } from '../lib/adminOrderState';
-import { buildMessengerOrderLink } from '../utils/messengerLinks';
+
 
 interface AdminOrdersTabProps {
   lang?: AppLanguage;
@@ -341,15 +341,7 @@ export const AdminOrdersTab: React.FC<AdminOrdersTabProps> = ({
                         {t(lang, 'orderPaymentStatusLabel')}{' '}
                         {PAYMENT_STATUS_NAMES[lang][ord.paymentStatus]}
                       </span>
-                      <a
-                        href={buildMessengerOrderLink({
-                          messenger: ord.preferredMessenger,
-                          orderNumber: ord.orderNumber,
-                          accessCode: ord.guestAccessCode || undefined,
-                        })}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-semibold border transition-colors ${
+                      <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-semibold border transition-colors ${
                           ord.preferredMessenger === 'TELEGRAM'
                             ? 'bg-[#122634] border-[#29ADEB]/45 text-[#7DD3FC] hover:border-[#29ADEB]'
                             : 'bg-[#211838] border-[#9282FF]/45 text-[#C4B5FD] hover:border-[#9282FF]'
@@ -364,7 +356,7 @@ export const AdminOrdersTab: React.FC<AdminOrdersTabProps> = ({
                           {MESSENGER_NAMES[lang][ord.preferredMessenger]}
                           {ord.messengerContact ? ` · ${ord.messengerContact}` : ''}
                         </span>
-                      </a>
+                      </span>
                       {ord.guestAccessCode && (
                         <span className="px-2 py-0.5 rounded-full bg-[#0F0F14] border border-[#2E2D38] font-mono text-[10px] text-neutral-400">
                           {t(lang, 'orderTrackingCodeShort')} {ord.guestAccessCode}

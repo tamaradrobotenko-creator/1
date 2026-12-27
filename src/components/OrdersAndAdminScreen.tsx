@@ -1,3 +1,4 @@
+import { StoreContacts } from './StoreContacts';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -59,7 +60,7 @@ import {
   clearPanelSessionToken,
   verifyStoredPanelSessionOnServer,
 } from '../lib/adminSession';
-import { buildMessengerOrderLink } from '../utils/messengerLinks';
+
 import { GuestOrdersPanel } from './GuestOrdersPanel';
 import { StaffPasswordModal } from './StaffPasswordModal';
 
@@ -486,6 +487,7 @@ export const OrdersAndAdminScreen: React.FC<OrdersAndAdminScreenProps> = ({
         </div>
       )}
 
+      {authState.isAdmin && adminMode && <StoreContacts lang={lang} />}
       {/* Admin Sub-Navigation */}
       {authState.isAdmin && adminMode && (
         <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
@@ -694,15 +696,7 @@ export const OrdersAndAdminScreen: React.FC<OrdersAndAdminScreenProps> = ({
                             {PAYMENT_STATUS_NAMES[lang][payStatus]}
                           </span>
                           {ord.preferredMessenger && (
-                            <a
-                              href={buildMessengerOrderLink({
-                                messenger: ord.preferredMessenger,
-                                orderNumber: ord.orderNumber,
-                                accessCode: ord.guestAccessCode,
-                              })}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-semibold border transition-colors ${
+                            <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-semibold border transition-colors ${
                                 ord.preferredMessenger === 'TELEGRAM'
                                   ? 'bg-[#E8F6FD] dark:bg-[#132938] border-[#29ADEB]/60 dark:border-[#29ADEB]/50 text-[#0E5E86] dark:text-[#8CE0FF]'
                                   : 'bg-[#EFEAFF] dark:bg-[#231B3B] border-[#7D6BE8]/60 dark:border-[#9282FF]/50 text-[#4B39A8] dark:text-[#D0C7FF]'
@@ -719,7 +713,7 @@ export const OrdersAndAdminScreen: React.FC<OrdersAndAdminScreenProps> = ({
                                   ? ` · ${ord.messengerContact}`
                                   : ''}
                               </span>
-                            </a>
+                            </span>
                           )}
                         </div>
                       </div>

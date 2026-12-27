@@ -1,3 +1,4 @@
+import { ContactLinks } from './components/StoreContacts';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import {
@@ -964,6 +965,7 @@ export default function App() {
           ) : (
             <>
               {activeTab === 'CATALOG' && (
+                <>
                 <CatalogScreen
                   lang={lang}
                   products={products}
@@ -981,6 +983,7 @@ export default function App() {
                   onCustomButtonClick={handleCustomButtonClick}
                   onClearRecentlyTried={clearRecentlyTried}
                 />
+                <ContactLinks lang={lang} /></>
               )}
 
               {activeTab === 'AR_STUDIO' && (

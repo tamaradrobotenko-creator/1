@@ -1,3 +1,4 @@
+import { StoreContacts } from './StoreContacts';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   ArrowLeft,
@@ -638,6 +639,7 @@ export const SupabaseAdminScreen: React.FC<SupabaseAdminScreenProps> = ({
           </div>
         </div>
 
+        {isAdmin && <StoreContacts lang={lang} />}
         {/* Compact Mobile Hamburger Navigation (< lg) */}
         <div className="lg:hidden relative">
           <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-2xl bg-[#16161C] border border-[#2B2A34]">

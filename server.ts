@@ -1,3 +1,4 @@
+import { normalizeContacts, channels } from './src/lib/storeContacts.ts';
 import 'dotenv/config';
 import { validateOrderPatch } from './src/lib/adminOrderState.ts';
 import crypto from 'node:crypto';
@@ -1867,6 +1868,41 @@ async function startServer() {
     } catch { return res.sendStatus(503); }
   });
 
+  app.get('/api/shop/contacts',async (_req:Request,res:Response)=>{
+    res.set('Cache-Control','no-store');
+    try{
+      const db=getSupabaseAdminClient();
+      if(!db)return res.sendStatus(503);
+      const {data,error}=await db.from('ll_store_contacts').select('settings').eq('id','main').single();
+      if(error)return res.sendStatus(503);
+      const contacts=normalizeContacts(data.settings);
+      for(const key of channels)if(!contacts[key].enabled)contacts[key].value='';
+      return res.json({contacts});
+    }catch{return res.sendStatus(503);}
+  });
+  app.all('/api/admin/contacts',async (req:Request,res:Response)=>{
+    res.set('Cache-Control','private, no-store');
+    try{
+      const staff=await verifyStaffCaller(req,true);
+      if(staff.ok===false)return res.sendStatus(staff.status);
+      const db=getSupabaseAdminClient();
+      if(!db)return res.sendStatus(503);
+      const table=db.from('ll_store_contacts');
+      if(req.method==='GET'){
+        const {data,error}=await table.select('settings,revision').eq('id','main').single();
+        return error?res.sendStatus(503):res.json(data);
+      }
+      if(req.method!=='PUT')return res.sendStatus(405);
+      const revision=req.body?.revision;
+      if(!Number.isSafeInteger(revision))return res.sendStatus(400);
+      let settings;
+      try{settings=normalizeContacts(req.body.settings);}catch{return res.sendStatus(400);}
+      const {data,error}=await table.update({settings,revision:revision+1}).eq('id','main')
+        .eq('revision',revision).select('settings,revision').maybeSingle();
+      if(error)return res.sendStatus(503);
+      return data?res.json(data):res.sendStatus(409);
+    }catch{return res.sendStatus(503);}
+  });
   app.all('/api/shop/storefront', async (req: Request,res: Response) => {
     res.set('Cache-Control','no-store');
     try {

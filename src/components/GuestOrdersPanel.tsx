@@ -1,3 +1,4 @@
+import { ContactLinks } from './StoreContacts';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Check,
@@ -33,7 +34,7 @@ import {
 import { AppLanguage, OrderStatus, PickupLocation } from '../types/jewelry';
 import {
   buildGuestOrderShareUrl,
-  buildMessengerOrderLink,
+
   parseGuestOrderLinkInput,
 } from '../utils/messengerLinks';
 
@@ -258,11 +259,7 @@ export const GuestOrdersPanel: React.FC<GuestOrdersPanelProps> = ({
   };
 
   const renderOrderCard = (ord: SupabaseOrderRecord) => {
-    const messengerHref = buildMessengerOrderLink({
-      messenger: ord.preferredMessenger,
-      orderNumber: ord.orderNumber,
-      accessCode: ord.guestAccessCode || undefined,
-    });
+
     const shareUrl = buildGuestOrderShareUrl({
       orderNumber: ord.orderNumber,
       accessCode: ord.guestAccessCode || undefined,
@@ -369,28 +366,7 @@ export const GuestOrdersPanel: React.FC<GuestOrdersPanelProps> = ({
 
         {/* Messenger CTA + Share Tracking Link */}
         <div className="pt-2.5 border-t border-[#E5DDD0] dark:border-[#393444]/70 flex flex-wrap items-center gap-2">
-          <a
-            href={messengerHref}
-            target="_blank"
-            rel="noopener noreferrer"
-            className={`inline-flex items-center gap-1.5 min-h-[36px] px-3.5 rounded-full text-xs font-semibold transition-colors ${
-              ord.preferredMessenger === 'TELEGRAM'
-                ? 'bg-[#E8F6FD] dark:bg-[#132938] border border-[#29ADEB]/70 dark:border-[#29ADEB]/60 text-[#0E5E86] dark:text-[#8CE0FF] hover:bg-[#D5EEFB] dark:hover:bg-[#19384D]'
-                : 'bg-[#EFEAFF] dark:bg-[#231B3B] border border-[#7D6BE8]/65 dark:border-[#9282FF]/60 text-[#4B39A8] dark:text-[#D0C7FF] hover:bg-[#E4DCFF] dark:hover:bg-[#2F2450]'
-            }`}
-          >
-            {ord.preferredMessenger === 'TELEGRAM' ? (
-              <Send className="w-3.5 h-3.5" />
-            ) : (
-              <MessageCircle className="w-3.5 h-3.5" />
-            )}
-            <span>
-              {ord.preferredMessenger === 'TELEGRAM'
-                ? t(lang, 'openTelegramBotCta')
-                : t(lang, 'openViberChatCta')}
-            </span>
-            <ExternalLink className="w-3 h-3 opacity-75" />
-          </a>
+          <ContactLinks lang={lang} />
 
           <button
             type="button"
